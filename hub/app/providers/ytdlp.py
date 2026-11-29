@@ -341,6 +341,28 @@ def listen_format(info: dict) -> dict | None:
     return max(pool, key=lambda f: f.get("abr") or f.get("tbr") or 0) if pool else None
 
 
+def available_formats_note(info: dict | None, *, limit: int = 24) -> str:
+    """Compact list for errors when yt-dlp says «Use --list-formats» but the UI never runs that flag."""
+    rows: list[str] = []
+    for f in (info or {}).get("formats") or []:
+        if not isinstance(f, dict) or not f.get("format_id"):
+            continue
+        parts = [str(f["format_id"]), str(f.get("ext") or "?")]
+        if (acodec := f.get("acodec")) and acodec != "none":
+            parts.append(f"a={acodec}")
+        if (vcodec := f.get("vcodec")) and vcodec != "none":
+            parts.append(f"v={vcodec}")
+        if abr := f.get("abr") or f.get("tbr"):
+            parts.append(f"{abr:g}kbps" if isinstance(abr, (int, float)) else f"{abr}kbps")
+        if note := f.get("format_note"):
+            parts.append(str(note))
+        rows.append(" ".join(parts))
+    if not rows:
+        return "available formats: none"
+    shown, rest = rows[:limit], len(rows) - limit
+    return "available formats: " + "; ".join(shown) + (f" (+{rest} more)" if rest > 0 else "")
+
+
 def ytm_client_version() -> str:
     try:
         from yt_dlp.extractor.youtube._base import INNERTUBE_CLIENTS
@@ -481,8 +503,11 @@ class YtdlpProvider:
             "fragment_retries": 3,
         }
         if self._youtube:
+            # Do not force player_client=mweb: YouTube's SABR experiment for mweb often leaves only
+            # storyboard formats («Requested format is not available»). yt-dlp's default clients return
+            # progressive audio; keep PO-token wiring for clients that still ask for it.
             opts.update({
-                "extractor_args": {"youtube": {"player_client": ["mweb"]}},
+                "extractor_args": {"youtube": {}},
                 "retries": 1,
                 "fragment_retries": 1,
                 "extractor_retries": 1,
@@ -504,6 +529,28 @@ class YtdlpProvider:
         ffmpeg = os.environ.get("FFMPEG_BIN")
         if ffmpeg and os.path.sep in ffmpeg:
             opts["ffmpeg_location"] = ffmpeg
+        # #region agent log
+        try:
+            import json as _json, time as _time
+            _ea = (opts.get("extractor_args") or {}).get("youtube") or {}
+            with open("/home/razz1k/projects/forks/HomeMusic/.cursor/debug-46e00e.log", "a", encoding="utf-8") as _f:
+                _f.write(_json.dumps({
+                    "sessionId": "46e00e", "runId": "post-fix", "hypothesisId": "B",
+                    "location": "ytdlp.py:_base_opts", "message": "yt-dlp base opts snapshot",
+                    "data": {
+                        "js_runtimes": list((opts.get("js_runtimes") or {}).keys()),
+                        "remote_ejs": self._remote_ejs,
+                        "remote_components": opts.get("remote_components"),
+                        "player_client": _ea.get("player_client"),
+                        "youtube_extractor_args": sorted(_ea.keys()),
+                        "has_pot": bool((opts.get("extractor_args") or {}).get("youtubepot-bgutilhttp", {}).get("base_url")),
+                        "provider": self.name,
+                    },
+                    "timestamp": int(_time.time() * 1000),
+                }, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+        # #endregion
         return opts
 
     def _extract(self, url: str, **opts: Any) -> dict:
@@ -761,12 +808,40 @@ class YtdlpProvider:
         }
 
         def download() -> Path:
+            info: dict | None = None
             with self._youtube_dl(opts) as ydl:
                 info = ydl.extract_info(self.media_url(c), download=False, process=False)
                 # A direct TLS probe cannot tell whether a cache is reachable through the proxy.
                 if not self._proxy:
                     info = on_answering_servers(info)
-                info = ydl.process_ie_result(info, download=True)
+                # #region agent log
+                try:
+                    import json as _json, time as _time
+                    _fmts = info.get("formats") or [] if isinstance(info, dict) else []
+                    _audio = [f for f in _fmts if isinstance(f, dict) and f.get("acodec") not in (None, "none")
+                              and f.get("vcodec") in (None, "none")]
+                    with open("/home/razz1k/projects/forks/HomeMusic/.cursor/debug-46e00e.log", "a", encoding="utf-8") as _f:
+                        _f.write(_json.dumps({
+                            "sessionId": "46e00e", "runId": "post-fix", "hypothesisId": "B",
+                            "location": "ytdlp.py:fetch.download", "message": "formats before process_ie_result",
+                            "data": {
+                                "video_id": c.provider_id,
+                                "n_formats": len(_fmts),
+                                "n_audio": len(_audio),
+                                "audio_ids": [f.get("format_id") for f in _audio[:8]],
+                            },
+                            "timestamp": int(_time.time() * 1000),
+                        }, ensure_ascii=False) + "\n")
+                except Exception:
+                    pass
+                # #endregion
+                try:
+                    info = ydl.process_ie_result(info, download=True)
+                except (DownloadError, ExtractorError) as e:
+                    msg = str(e)
+                    if "format is not available" in msg.lower():
+                        raise type(e)(f"{msg} ({available_formats_note(info)})") from e
+                    raise
             for rd in (info or {}).get("requested_downloads") or []:
                 if (fp := rd.get("filepath")) and Path(fp).is_file():
                     return Path(fp)
