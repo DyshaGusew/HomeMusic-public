@@ -4,6 +4,7 @@ import { downloadRef, hasNext, hasPrev, next, prev, seek, setVolume, stopListeni
 import { STANDALONE } from '../lib/embedded';
 import { addRec, hideRec } from '../lib/smartShuffle';
 import { Link, enc } from '../lib/router';
+import { DislikeButton } from './DislikeButton';
 import { Icon } from './Icon';
 import { LikeButton } from './LikeButton';
 import { TrackMenuButton } from './TrackMenu';
@@ -11,9 +12,10 @@ import { Cover, IconButton, Spinner, cx } from './ui';
 
 /** Listening to a catalog track before downloading it: sits above the tab bar (inside the app: at the bottom of
  * the Hub page, which the app keeps above its own player). Publishes its height as `--player-h`.
- * ♥ stars the song (a track that isn't downloaded is downloaded first); ⏮/⏭ move through the list it was
- * started from («Моя волна» — 〜 before the artist: the list goes on by itself, `lib/wave.ts`). In a plain browser
- * a tap on the track opens the full player with the queue (`/player`); inside the app — the album. */
+ * ♥ stars the song (a track that isn't downloaded is downloaded first); 👎 next to it marks «Не нравится»;
+ * ⏮/⏭ move through the list it was started from («Моя волна» — 〜 before the artist: the list goes on by itself,
+ * `lib/wave.ts`). In a plain browser a tap on the track opens the full player with the queue (`/player`);
+ * inside the app — the album. */
 export function MiniPlayer() {
   const track = useListen((s) => s.track);
   const phase = useListen((s) => s.phase);
@@ -126,6 +128,7 @@ export function MiniPlayer() {
             </div>
           )}
           <TrackMenuButton track={{ ...track, nd_song_id: info?.nd_song_id }} className="w-9" inPlayer />
+          <DislikeButton songId={info?.nd_song_id} refId={track.ref} artist={track.artist} title={track.title} className="-mr-1" />
           <LikeButton songId={info?.nd_song_id} refId={track.ref} title={track.title} data={{ ...track }} className="-mr-1" />
           <button
             type="button"
