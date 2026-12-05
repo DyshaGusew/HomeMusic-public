@@ -186,7 +186,12 @@ function DownloadRow({
       <div className="flex shrink-0 flex-col items-center">
         {active ? (
           <IconButton icon="x" label="Отменить" busy={busy} onClick={onCancel} className="text-muted" />
-        ) : problem || item.status === 'cancelled' ? (
+        ) : problem ? (
+          <>
+            <IconButton icon="x" label="Отменить" busy={busy} onClick={onCancel} className="text-muted" />
+            <IconButton icon="refresh" label="Повторить" busy={busy} onClick={onRetry} className="text-muted" />
+          </>
+        ) : item.status === 'cancelled' ? (
           <IconButton icon="refresh" label="Повторить" busy={busy} onClick={onRetry} className="text-muted" />
         ) : onPlay ? (
           <IconButton icon="play" label={`Слушать «${item.title}»`} onClick={onPlay} className="!text-accent" />
