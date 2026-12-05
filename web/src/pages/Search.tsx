@@ -160,7 +160,7 @@ function RecentSearches({ onPick }: { onPick: (q: string) => void }) {
   if (!res.data && res.loading) return <SkeletonRows n={3} />;
   if (res.error && !recent.length) return <ErrorState text={res.error} onRetry={() => res.reload()} />;
   if (!recent.length) {
-    return <Empty icon="search" title="Что будем слушать?" text="Ищите по каталогу Deezer и hitmoz, по своей библиотеке или по файлам в источниках." />;
+    return <Empty icon="search" title="Что будем слушать?" text="Ищите по каталогу Deezer, по своей библиотеке или по файлам в источниках." />;
   }
   return (
     <div>
@@ -400,7 +400,7 @@ function ProviderResults({ q }: { q: string }) {
   const res = useAsync<ProviderSearchOut>((s) => api.searchProviders(q, s, 'sources'), [q]);
   return (
     <div className="pb-4">
-      <p className="px-4 pt-1 text-xs text-muted">Сырые файлы из hitmoz, hitmos.fm и YouTube. Выберите конкретный файл, если автоматический выбор не подходит; ▷ — послушать его до скачивания.</p>
+      <p className="px-4 pt-1 text-xs text-muted">Выберите конкретный файл, если автоматический выбор не подходит. Кнопка ▷ запускает предпрослушивание.</p>
       <FileResults res={res} skeleton={6} empty={<Empty icon="search" title="Файлы не найдены" />} />
     </div>
   );

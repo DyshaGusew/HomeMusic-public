@@ -200,7 +200,8 @@ _http: httpx.AsyncClient | None = None  # Deezer preview CDN
 _media: httpx.AsyncClient | None = None
 
 
-async def choose(ref: str, *, background: bool = False, stale: Choice | None = None, full_only: bool = False) -> Choice:
+async def choose(ref: str, *, background: bool = False, stale: Choice | None = None, full_only: bool = False,
+                 probe: bool | None = None) -> Choice:
     """The pick for `ref`: in memory, remembered or found now. Concurrent callers share one resolution, which
     also survives the caller going away (the next tap finds it ready). `background`: a prefetch, which yields to
     user requests (a user request joining it lifts it). `stale`: this pick did not open, find another."""
@@ -211,7 +212,8 @@ async def choose(ref: str, *, background: bool = False, stale: Choice | None = N
     job = _inflight.get(ref)
     if job is None:
         prio = Priority(background)
-        coro = _resolve(ref, probe=background or stale is not None, remembered=stale is None, full_only=full_only)
+        should_probe = background if probe is None else probe
+        coro = _resolve(ref, probe=should_probe or stale is not None, remembered=stale is None, full_only=full_only)
         job = _Job(asyncio.create_task(coro, context=priority_context(prio)), prio)
         _inflight[ref] = job
 
@@ -226,7 +228,7 @@ async def choose(ref: str, *, background: bool = False, stale: Choice | None = N
     choice = await asyncio.shield(job.task)
     if full_only and choice.kind == "preview":
         # A foreground request may have joined an older browser/prefetch resolution.
-        return await choose(ref, background=background, stale=choice, full_only=True)
+        return await choose(ref, background=background, stale=choice, full_only=True, probe=probe)
     return choice
 
 
@@ -236,6 +238,11 @@ def _usable(c: Choice) -> bool:
 
 
 MOBILE = "mobile"  # the quality of a stream for a metered network (`light`)
+MOBILE_AAC = "mobile-aac"  # browser variant for Safari
+
+
+def _light_ident(ident: str, quality: str | None) -> str:
+    return light.AAC_PREFIX + ident if quality == MOBILE_AAC else ident
 
 
 async def open_media(ref: str, range_header: str | None, *, ahead: bool = False, quality: str | None = None,
@@ -245,20 +252,22 @@ async def open_media(ref: str, range_header: str | None, *, ahead: bool = False,
     played tracks. `quality` "mobile": the light variant when the file is heavy (`app.light`). A pick none of whose
     files opens is replaced by a new one (once)."""
     c = await choose(ref, background=ahead, full_only=full_only)
-    lite = quality == MOBILE
+    lite = quality in (MOBILE, MOBILE_AAC)
     for retry in (False, True):
         if c.kind == "library":
             assert c.path is not None
-            return await _lighten(c, Media(c, path=c.path), c.path, _library_ident(c.path), ahead) if lite                 else Media(c, path=c.path)
+            media = Media(c, path=c.path)
+            return await _lighten(c, media, c.path, _light_ident(_library_ident(c.path), quality), ahead) if lite else media
         if _downloads_only(c):
-            await _predownload(c)
+            await _predownload(c, background=ahead)
             _heard(c)
             assert c.local is not None
             media = Media(c, path=c.local, media_type=local_media_type(c.local))
-            return await _lighten(c, media, c.local, _file_ident(c), ahead) if lite else media
+            return await _lighten(c, media, c.local, _light_ident(_file_ident(c), quality), ahead) if lite else media
         if c.kind != "full":
             break
-        known = await light.cached(_file_ident(c)) if lite else None
+        ident = _light_ident(_file_ident(c), quality)
+        known = await light.cached(ident) if lite else None
         if known is not None and known[0] is not None:  # the light copy is on disk: no need for the file at all
             _heard(c)
             return _variant(c, known)
@@ -268,7 +277,7 @@ async def open_media(ref: str, range_header: str | None, *, ahead: bool = False,
             _heard(c)
             variant = known[1] if known else light.PENDING
             if lite and known is None:
-                media, variant = await _lighten_copy(c, cp, ahead)
+                media, variant = await _lighten_copy(c, cp, ident, ahead)
                 if media is not None:
                     return media
             if media := await _from_copy(c, cp, range_header, foreground=not ahead):
@@ -299,7 +308,8 @@ def _file_ident(c: Choice) -> str:
 def _variant(c: Choice, hit: tuple[Path | None, str], original: Media | None = None) -> Media:
     path, variant = hit
     if path is not None:
-        return Media(c, path=path, media_type=light.MEDIA_TYPE, variant=variant)
+        media_type = light.AAC_MEDIA_TYPE if path.suffix == ".m4a" else light.MEDIA_TYPE
+        return Media(c, path=path, media_type=media_type, variant=variant)
     assert original is not None
     return replace(original, variant=variant)
 
@@ -308,14 +318,16 @@ async def _lighten(c: Choice, media: Media, src: Path, ident: str, ahead: bool) 
     """The answer for a light request when the file is on disk: its Opus copy, or `media` itself (light enough as
     it is, or the copy is not ready in time)."""
     hit = await light.get(src, ident, wait_s=light.WAIT_AHEAD_S if ahead else light.WAIT_S)
+    if hit[0] is None and light.requires_aac(ident):
+        raise ListenError(503, "Версия AAC пока недоступна. Попробуйте включить трек снова.")
     return _variant(c, hit, media)
 
 
-async def _lighten_copy(c: Choice, cp: _Copy, ahead: bool) -> tuple[Media | None, str]:
+async def _lighten_copy(c: Choice, cp: _Copy, ident: str, ahead: bool) -> tuple[Media | None, str]:
     """The same for a catalog track, whose file is the server copy: the copy is waited for, then the encode. No
     media: the original plays (the variant to say), and the light copy is finished in the background."""
-    ident = _file_ident(c)
-    wait_s = light.WAIT_AHEAD_S if ahead else light.WAIT_S
+    needs_aac = ident.startswith(light.AAC_PREFIX) and cp.media_type in ("audio/ogg", "audio/webm", "video/webm")
+    wait_s = light.WAIT_AHEAD_S if ahead or needs_aac else light.WAIT_S
     t0 = time.monotonic()
     try:
         await asyncio.wait_for(cp.until(cp.settled), wait_s)
@@ -325,17 +337,21 @@ async def _lighten_copy(c: Choice, cp: _Copy, ahead: bool) -> tuple[Media | None
         hit = await light.get(cp.path, ident, wait_s=max(wait_s - (time.monotonic() - t0), 0.2))
         if hit[0] is not None:
             return _variant(c, hit), light.LIGHT
+        if needs_aac or light.requires_aac(ident):
+            raise ListenError(503, "Версия AAC пока недоступна. Попробуйте включить трек снова.")
         return None, hit[1]
-    light.served_original(ident)
     if not cp.settled():
-        _spawn(_make_light(c, cp), background=True)
+        _spawn(_make_light(cp, ident), background=True)
+    if needs_aac:
+        raise ListenError(503, "Версия AAC пока недоступна. Попробуйте включить трек снова.")
+    light.served_original(ident)
     return None, light.PENDING
 
 
-async def _make_light(c: Choice, cp: _Copy) -> None:
+async def _make_light(cp: _Copy, ident: str) -> None:
     """Finish the light copy of a catalog track once its server copy is complete."""
     await cp.until(cp.settled)
-    if cp.done and (task := light.ensure(cp.path, _file_ident(c))) is not None:
+    if cp.done and (task := light.ensure(cp.path, ident)) is not None:
         await task
 
 
@@ -364,14 +380,24 @@ async def _warm_light(refs: list[str]) -> None:
     for ref in refs:
         try:
             c = await choose(ref, background=True)
-            if c.kind == "full" and await light.cached(_file_ident(c)) is not None:
-                continue  # made already (or light enough as it is)
-            if (src := await _light_source(c)) is not None and (task := light.ensure(*src)) is not None:
-                await task
+            await _warm_light_choice(c, MOBILE)
         except asyncio.CancelledError:
             raise
         except Exception as e:
             log.info("listen %s: no light copy: %r", ref, e)
+
+
+async def _warm_light_choice(c: Choice, quality: str) -> None:
+    if c.kind == "full" and await light.cached(_light_ident(_file_ident(c), quality)) is not None:
+        return
+    if (source := await _light_source(c)) is not None:
+        path, ident = source
+        if (task := light.ensure(path, _light_ident(ident, quality))) is not None:
+            await task
+
+
+def load_light_ahead(c: Choice, quality: str) -> asyncio.Task:
+    return _spawn(_warm_light_choice(c, quality), background=True)
 
 
 def _heard(c: Choice) -> None:
@@ -558,17 +584,16 @@ async def _warm(ref: str) -> None:
         _missed[ref] = time.monotonic() + (MISS_TTL_S if e.status == 404 else TRANSIENT_TTL_S)
 
 
-def load_ahead(c: Choice) -> None:
+def load_ahead(c: Choice) -> asyncio.Task | None:
     """The client plays this pick next: its file goes to the Hub's disk now (the server copy, or the local copy of a
     source without plain HTTP audio), so the switch to it starts at once instead of waiting for the source (YouTube
     takes seconds to open a file). Loaded ahead, it waits while a played track's copy downloads."""
     if c.kind != "full" or c.candidate is None:
-        return  # a library file is on disk already; a preview is not played
+        return None  # a library file is on disk already; a preview is not played
     if _downloads_only(c):
-        if c.ref not in _fetching:
-            _spawn(_predownload(c), background=True)
-        return
-    _server_copy(c, background=True)
+        job = _fetching.get(c.ref)
+        return job.task if job else _spawn(_predownload(c), background=True)
+    return _server_copy(c, background=True).task
 
 
 async def reset() -> None:
@@ -628,7 +653,11 @@ async def _resolve(ref: str, *, probe: bool, remembered: bool, full_only: bool =
         return await _resolve_file(ref, probe=probe, remembered=remembered)
     if src == "nd":
         return await _resolve_song(ref, id_)
-    if not (src == "dz" and svc.deezer is not None or src == "hm" and "hitmoz" in svc.providers):
+    if src == "dz" and (local := await _owned_catalog_song(ref, id_)) is not None:
+        _prune()
+        _choices[ref] = local
+        return local
+    if not ((src == "dz" and svc.deezer is not None) or (src == "hm" and "hitmoz" in svc.providers)):
         raise ListenError(400, "Этот трек нельзя послушать")
     choice = await _remembered(ref) if remembered else None
     if choice is not None and full_only and choice.kind == "preview":
@@ -686,6 +715,21 @@ async def _resolve_song(ref: str, song_id: str) -> Choice:
     choice = Choice(ref, "library", found[1], found[2], found[3], path=path, nd_song_id=song_id)
     _choices[ref] = choice
     return choice
+
+
+async def _owned_catalog_song(ref: str, deezer_id: str) -> Choice | None:
+    """Play an exact library copy even if the external catalog is down."""
+    async with session_scope() as s:
+        rows = (await s.execute(
+            select(Track.path, Track.artist, Track.title, Track.duration_s, Track.nd_song_id)
+            .where(Track.deezer_track_id == deezer_id).order_by(Track.id.desc())
+        )).all()
+    root = get_settings().library_dir
+    for rel, artist, title, duration_s, song_id in rows:
+        path = root / rel
+        if path.is_file():
+            return Choice(ref, "library", artist, title, duration_s, path=path, nd_song_id=song_id)
+    return None
 
 
 async def _resolve_deezer(ref: str, id_: str, probe: bool, *, full_only: bool = False) -> Choice:
@@ -868,17 +912,18 @@ def _downloads_only(c: Choice) -> bool:
     return provider is not None and not getattr(provider, "streams", True)
 
 
-async def _predownload(c: Choice) -> Path:
+async def _predownload(c: Choice, *, background: bool | None = None) -> Path:
     """The local copy of the file (downloaded now, or already). Concurrent callers share one download; a user
     request joining a background one lifts it."""
     if c.local is not None and c.local.is_file():
         await asyncio.to_thread(os.utime, c.local)  # in use: pruned last
         return c.local
+    background = in_background() if background is None else background
     job = _fetching.get(c.ref)
     if job is None:
         assert c.candidate is not None
-        prio = Priority(in_background())
-        job = _Job(asyncio.create_task(_fetch_local(c.ref, c.candidate), context=priority_context(prio)), prio)
+        prio = Priority(background)
+        job = _Job(asyncio.create_task(_fetch_local(c.ref, c.candidate, prio), context=priority_context(prio)), prio)
         _fetching[c.ref] = job
 
         def done(t: asyncio.Task, _ref: str = c.ref) -> None:
@@ -887,13 +932,13 @@ async def _predownload(c: Choice) -> Path:
                 t.exception()  # retrieved here: nobody may be awaiting it any more
 
         job.task.add_done_callback(done)
-    elif not in_background():
+    elif not background:
         job.prio.foreground()
     c.local = await asyncio.shield(job.task)
     return c.local
 
 
-async def _fetch_local(ref: str, cand: Candidate) -> Path:
+async def _fetch_local(ref: str, cand: Candidate, prio: Priority) -> Path:
     provider = svc.providers.get(cand.provider)
     if provider is None:
         raise ListenError(404, "Источник отключён")
@@ -903,6 +948,7 @@ async def _fetch_local(ref: str, cand: Candidate) -> Path:
     dest = root / _local_name(ref)
     try:
         await asyncio.to_thread(dest.mkdir, parents=True, exist_ok=True)
+        await _yield_to_played(prio)
         path = await provider.fetch(cand, dest)
     except Exception as e:
         await asyncio.to_thread(shutil.rmtree, dest, True)
@@ -982,9 +1028,9 @@ def _stir() -> None:
         _calm.set()
 
 
-async def _yield_to_played(cp: _Copy) -> None:
+async def _yield_to_played(prio: Priority) -> None:
     """A copy loaded ahead waits while a copy of a played track downloads."""
-    while cp.prio.background and _urgent():
+    while prio.background and _urgent():
         _stir()
         assert _calm is not None
         try:  # re-checked now and then: the copy may have been lifted meanwhile
@@ -1027,7 +1073,7 @@ async def _download_copy(c: Choice, cp: _Copy) -> None:
                     cp.media_type = ctype if ctype.startswith("audio/") else src.media_type
                     await cp.changed()
                 async for chunk in resp.aiter_raw():
-                    await _yield_to_played(cp)
+                    await _yield_to_played(cp.prio)
                     await asyncio.to_thread(_write_all, f, chunk)
                     cp.have += len(chunk)
                     drops = 0

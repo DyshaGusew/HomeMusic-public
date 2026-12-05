@@ -5,6 +5,7 @@ Needs ffmpeg/ffprobe (generates real audio and runs the post-download check) —
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import os
@@ -326,8 +327,9 @@ async def test_review_does_not_block_playlist_and_clear_keeps_delayed_insertion_
     assert r.status_code == 200 and r.json()["removed"] == 0, r.text
 
     # Picking a file for the missing song fills the gap before the already added song.
-    r = await c.post(f"/api/downloads/items/{review['id']}/retry", json={"candidate_index": 0})
-    assert r.status_code == 200, r.text
+    url = f"/api/downloads/items/{review['id']}/retry"
+    results = await asyncio.gather(*(c.post(url, json={"candidate_index": 0}) for _ in range(2)))
+    assert sorted(r.status_code for r in results) == [200, 409]
     await drain_jobs()
     assert state["playlists"]["pl1"]["songs"] == ["nd1", "nd0"]
     r = await c.post("/api/downloads/clear")
@@ -383,11 +385,11 @@ async def test_explicit_russian_track_without_reuploads_takes_the_new_copy_with_
 
 
 async def test_reuploads_in_the_russian_source_order_are_not_searched_twice(env):
-    from app.config import SourcesCfg, get_settings
+    from app.config import get_settings
     from app.jobs.downloads import MAYBE_CENSORED
 
     reups = explicit_catalog_with_reuploads(env, hitmoz_uploaded=date(2026, 5, 1), reuploaded=False)
-    get_settings().cfg.sources.ru = SourcesCfg().ru  # YouTube re-uploads are a regular source of Russian tracks
+    get_settings().cfg.sources.ru = ["hitmoz", "yt_reupload", "ytdlp"]
     item = await download_one(env["client"], {"artist": "Кино", "title": "Группа крови"})
     assert item["status"] == "done", item
     assert item["provider"] == "hitmoz" and MAYBE_CENSORED in item["warnings"]
@@ -402,6 +404,8 @@ async def test_explicit_russian_track_with_an_old_copy_skips_reuploads(env):
 
 
 async def test_provider_search_groups(env):
+    from app.config import get_settings
+
     add_reuploads(env)
 
     async def providers(**group: str) -> list[str]:
@@ -412,6 +416,12 @@ async def test_provider_search_groups(env):
     assert await providers() == ["hitmoz", "yt_reupload"]
     assert await providers(group="sources") == ["hitmoz"]
     assert await providers(group="reuploads") == ["yt_reupload"]
+
+    sources = get_settings().cfg.sources
+    sources.ru = ["hitmos_fm"]
+    sources.default = ["hitmos_fm"]
+    assert await providers() == ["yt_reupload"]
+    assert await providers(provider="hitmoz") == ["hitmoz"]
 
 
 async def test_picked_reupload_gets_catalog_tags(env):
@@ -850,10 +860,20 @@ async def test_a_track_navidrome_never_finds_stops_the_scans_after_a_few_passes(
 
     from app.db import session_scope
     from app.jobs.downloads import SCAN_PASSES, enqueue_scan
-    from app.models import Job
+    from app.models import DownloadBatch, DownloadItem, Job, User
 
-    await add_unlinked("Нет/Такого/файла.mp3", "Призрак")
+    path = "Нет/Такого/файла.mp3"
+    track_id = await add_unlinked(path, "Призрак")
     async with session_scope() as s:
+        user = (await s.execute(select(User).where(User.nd_username == "admin"))).scalar_one()
+        batch = DownloadBatch(user_id=user.id, origin="manual", title="Проверка сканирования")
+        s.add(batch)
+        await s.flush()
+        item = DownloadItem(batch_id=batch.id, user_id=user.id, track_id=track_id, status="importing",
+                            query_json={"query": {"artist": "Артист", "title": "Призрак"}})
+        s.add(item)
+        await s.flush()
+        item_id = item.id
         await enqueue_scan(s)
 
     await drain_jobs(max_rounds=3 * SCAN_PASSES)
@@ -862,6 +882,19 @@ async def test_a_track_navidrome_never_finds_stops_the_scans_after_a_few_passes(
         scans = (await s.execute(select(Job.status, func.count()).where(Job.kind == "nd_scan").group_by(Job.status))).all()
     assert dict(scans) == {"done": 1 + SCAN_PASSES}
     assert env["state"]["scans"] == 1 + SCAN_PASSES
+    c = env["client"]
+    item = (await c.get(f"/api/downloads/{item_id}")).json()
+    assert (item["status"], item["error"]) == ("importing", "Файл отсутствует в папке библиотеки")
+
+    library_file = env["music"] / "library" / path
+    library_file.parent.mkdir(parents=True)
+    library_file.write_bytes(env["src"].read_bytes())
+    result = await c.post(f"/api/downloads/items/{item_id}/retry", json={})
+    assert result.status_code == 200 and result.json()["track_id"] == track_id
+    await drain_jobs()
+    item = (await c.get(f"/api/downloads/{item_id}")).json()
+    assert item["status"] == "done" and item["error"] is None and item["nd_song_id"]
+    assert env["fake"].fetched == 0
 
 
 async def test_accept_anyway_imports_despite_duration_mismatch(env):

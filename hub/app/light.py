@@ -43,6 +43,8 @@ FAILED_S = 1800  # a source ffmpeg failed on is not tried again this long
 ENCODE_TIMEOUT_S = 300
 SUFFIX = ".opus"
 MEDIA_TYPE = "audio/ogg"
+AAC_MEDIA_TYPE = "audio/mp4"
+AAC_PREFIX = "aac:"
 
 # What a request is answered with (header `X-HomeMusic-Variant`)
 LIGHT = "light"  # the Opus copy
@@ -52,6 +54,7 @@ PENDING = "original-pending"  # the copy is not ready (or failed): the original,
 _sem: PrioritySemaphore | None = None
 _jobs: dict[str, tuple[asyncio.Task[Path], Priority]] = {}
 _kbps: dict[str, int | None] = {}  # key -> probed bitrate
+_aac_required: set[str] = set()
 _served_original: dict[str, float] = {}  # key -> monotonic time an original was served in place of the copy
 _failed: dict[str, float] = {}  # key -> monotonic time ffmpeg failed
 
@@ -63,15 +66,20 @@ def root() -> Path:
 def key_of(ident: str) -> str:
     """The copy's name: `ident` says which bytes the source is (a library file: path, size, mtime; a server copy:
     its ref and file)."""
-    return hashlib.sha1(ident.encode()).hexdigest()[:24]
+    digest = hashlib.sha1(ident.encode()).hexdigest()[:24]
+    return f"aac-{digest}" if ident.startswith(AAC_PREFIX) else digest
 
 
 def copy_path(key: str) -> Path:
-    return root() / (key + SUFFIX)
+    return root() / (key + (".m4a" if key.startswith("aac-") else SUFFIX))
 
 
 def is_heavy(kbps: int | None) -> bool:
     return kbps is not None and kbps > HEAVY_KBPS
+
+
+def requires_aac(ident: str) -> bool:
+    return key_of(ident) in _aac_required
 
 
 async def bitrate(src: Path, key: str, hint: int | None = None) -> int | None:
@@ -80,7 +88,10 @@ async def bitrate(src: Path, key: str, hint: int | None = None) -> int | None:
         _kbps[key] = hint
     elif key not in _kbps:
         try:
-            _kbps[key] = (await probe(src)).bitrate_kbps
+            info = await probe(src)
+            _kbps[key] = info.bitrate_kbps
+            if key.startswith("aac-") and info.codec in ("opus", "vorbis"):
+                _aac_required.add(key)
         except ProbeError as e:
             log.info("light %s: not probed: %s", src.name, e)
             _kbps[key] = None
@@ -91,13 +102,13 @@ async def cached(ident: str) -> tuple[Path | None, str] | None:
     """The answer for a source without touching the source, when it is known already: the copy on disk, the verdict
     that the source is light as it is, or that an original was served in its place a moment ago. None: not known."""
     key = key_of(ident)
-    if time.monotonic() - _served_original.get(key, -STICKY_S) < STICKY_S:
+    if key not in _aac_required and time.monotonic() - _served_original.get(key, -STICKY_S) < STICKY_S:
         return None, PENDING
     dest = copy_path(key)
     if await asyncio.to_thread(dest.is_file):
         await asyncio.to_thread(os.utime, dest)  # in use: pruned last
         return dest, LIGHT
-    if key in _kbps and not is_heavy(_kbps[key]):
+    if key in _kbps and key not in _aac_required and not is_heavy(_kbps[key]):
         return None, ORIGINAL
     return None
 
@@ -114,7 +125,7 @@ async def get(src: Path, ident: str, *, kbps: int | None = None, wait_s: float =
     if (hit := await cached(ident)) is not None:
         return hit
     key = key_of(ident)
-    if not is_heavy(await bitrate(src, key, kbps)):
+    if not is_heavy(await bitrate(src, key, kbps)) and key not in _aac_required:
         return None, ORIGINAL
     if time.monotonic() - _failed.get(key, -FAILED_S) < FAILED_S:
         served_original(ident)
@@ -124,7 +135,7 @@ async def get(src: Path, ident: str, *, kbps: int | None = None, wait_s: float =
         prio.foreground()  # a request is waiting for it now
         if _sem is not None:
             await _sem.kick()
-    done, _ = await asyncio.wait([task], timeout=wait_s)
+    done, _ = await asyncio.wait([task], timeout=max(wait_s, WAIT_AHEAD_S) if key in _aac_required else wait_s)
     if done and not task.cancelled() and task.exception() is None:
         return copy_path(key), LIGHT
     served_original(ident)
@@ -141,7 +152,7 @@ def ensure(src: Path, ident: str, *, kbps: int | None = None) -> asyncio.Task | 
 
 
 async def _ensure(src: Path, key: str, kbps: int | None) -> None:
-    if not is_heavy(await bitrate(src, key, kbps)):
+    if not is_heavy(await bitrate(src, key, kbps)) and key not in _aac_required:
         return
     try:
         await _start(src, key)[0]
@@ -188,16 +199,19 @@ async def _encode(src: Path, key: str) -> Path:
             raise
         log.info("light %s: %d → %d KB (%.1f s)", src.name, src.stat().st_size // 1024, dest.stat().st_size // 1024,
                  time.monotonic() - t0)
-    await asyncio.to_thread(prune, root(), MAX_BYTES, {k + SUFFIX for k in _jobs} | {dest.name})
+    await asyncio.to_thread(prune, root(), MAX_BYTES, {copy_path(k).name for k in _jobs} | {dest.name})
     return dest
 
 
 def ffmpeg_args(src: Path, out: Path) -> list[str]:
     """Audio only, no tags or cover; bit-exact so the same source gives the same bytes (a copy that was pruned and
     made again has the same size: a client that has half of it cached keeps reading the same file)."""
+    aac = out.name.endswith((".m4a", ".m4a.part"))
+    codec = (["-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", "-f", "ipod"] if aac else
+             ["-c:a", "libopus", "-b:a", f"{LIGHT_KBPS}k", "-vbr", "on", "-application", "audio", "-f", "ogg"])
     args = [ffmpeg_bin(), "-hide_banner", "-nostats", "-nostdin", "-loglevel", "error", "-y", "-i", str(src),
             "-map", "0:a:0", "-vn", "-map_metadata", "-1", "-fflags", "+bitexact", "-flags:a", "+bitexact",
-            "-c:a", "libopus", "-b:a", f"{LIGHT_KBPS}k", "-vbr", "on", "-application", "audio", "-f", "ogg", str(out)]
+            *codec, str(out)]
     nice = shutil.which("nice")
     return [nice, "-n", "10", *args] if nice else args
 
@@ -248,6 +262,7 @@ def reset() -> None:
         task.cancel()
     _jobs.clear()
     _kbps.clear()
+    _aac_required.clear()
     _served_original.clear()
     _failed.clear()
     _sem = None

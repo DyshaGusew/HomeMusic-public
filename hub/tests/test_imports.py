@@ -44,7 +44,9 @@ def snapshot():
 
 @pytest.mark.parametrize("suffix", ["", " (из фильма «Город»)", " (prod. by Producer)"],
                          ids=["latin-only", "soundtrack", "producer"])
-async def test_import_matches_hitmoz_after_deezer_miss(monkeypatch, suffix):
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_import_matches_hitmoz_after_deezer_miss(monkeypatch, suffix, enabled):
+    from app.config import get_settings
     from app.imports.resolve import catalog_track
     from app.services import svc
 
@@ -58,12 +60,14 @@ async def test_import_matches_hitmoz_after_deezer_miss(monkeypatch, suffix):
     hitmoz = FakeProvider(cands=search)
     monkeypatch.setattr(svc, "deezer", deezer)
     monkeypatch.setattr(svc, "providers", {"hitmoz": hitmoz})
+    sources = get_settings().cfg.sources
+    monkeypatch.setattr(sources, "default", ["hitmoz"] if enabled else ["hitmos_fm"])
 
     result = await catalog_track(track("Example", f"Midnight{suffix}"))
 
     assert deezer.searched == (2 if suffix else 1)
-    assert hitmoz.searched == 1
-    assert (result.match, result.ref) == ("probable", "hm:7")
+    assert hitmoz.searched == int(enabled)
+    assert (result.match, result.ref) == (("probable", "hm:7") if enabled else ("not_found", None))
 
 
 @pytest.fixture
@@ -350,12 +354,12 @@ async def test_full_import_downloads_in_the_background(env):
     assert imp["status"] == "running" and imp["has_token"]  # waits for the download; the sign-in is kept
 
     # Группа крови is in likes and in the playlist: one download, below the user's work, not shown as a download
-    [job] = await jobs("download_item")
-    assert job.priority < 0
-    [dl] = (await c.get("/api/downloads")).json()
+    downloads = await jobs("download_item")
+    assert len(downloads) == 2 and all(job.priority < 0 for job in downloads)
+    [dl] = [row for row in (await c.get("/api/downloads")).json() if row["title"] == "Группа крови"]
     assert dl["star"] and dl["import_id"] == imp["id"]
     assert {x["download_item_id"] for x in await items(c, imp) if x["title"] == "Группа крови" and x["kind"] == "track"} == {dl["id"]}
-    assert imp["stats"]["downloading"] == 1
+    assert imp["stats"]["downloading"] == 2 and imp["stats"]["not_found"] == 0
     # the liked album is only matched (download_albums is off), the playlist exists already
     [album] = await items(c, imp, collection_id=imp["collections"][2]["id"])
     assert (album["status"], album["ref"]) == ("waiting", "dz:10")
@@ -363,10 +367,84 @@ async def test_full_import_downloads_in_the_background(env):
     # the user asks for the same track: no second download, it goes first in the queue and shows as a download
     r = await c.post("/api/downloads", json={"track_refs": ["dz:100"]})
     assert r.status_code == 200, r.text
-    [job] = await jobs("download_item")
+    [job] = [job for job in await jobs("download_item") if job.payload_json["item_id"] == dl["id"]]
     assert job.priority == 0
-    [dl] = (await c.get("/api/downloads")).json()
+    [dl] = [row for row in (await c.get("/api/downloads")).json() if row["title"] == "Группа крови"]
     assert not dl["star"]
+
+
+async def test_import_uses_the_new_version_after_it_has_been_scanned(env):
+    from app.db import session_scope
+    from app.imports import core
+    from app.models import DownloadItem
+
+    source = snapshot()
+    source.collections[1].items = [item for item in source.collections[1].items if item.external_id != "9"]
+    env["state"]["snapshot"] = source
+    c = env["client"]
+    imp = await prepared(c)
+    playlist = imp["collections"][1]["id"]
+    await c.post(f"/api/imports/{imp['id']}/start", json={"collection_ids": [playlist], "mode": "full"})
+    await run_imports()
+    [row] = [x for x in await items(c, imp, collection_id=playlist) if x["title"] == KROVI["title"]]
+    download_id = row["download_item_id"]
+    first = await add_library_track(KROVI, "ndFirst")
+    alternative = cand("55", "https://audio.test/alternative")
+    async with session_scope() as s:
+        dl = await s.get(DownloadItem, download_id)
+        dl.track_id, dl.status = first, "done"
+        dl.candidates_json = [alternative.model_dump(mode="json")]
+        await core.downloads_done(s, [dl])
+    await run_imports()
+
+    r = await c.post(f"/api/downloads/items/{download_id}/retry", json={"candidate_index": 0})
+    assert r.status_code == 200 and r.json()["track_id"] is None
+    [current] = [x for x in await items(c, imp, collection_id=playlist) if x["id"] == row["id"]]
+    assert current["nd_song_id"] == "ndFirst"
+
+    second = await add_library_track({**KROVI, "title": "Группа крови (другая версия)"}, "ndSecond")
+    async with session_scope() as s:
+        dl = await s.get(DownloadItem, download_id)
+        dl.track_id, dl.status = second, "done"
+        await core.downloads_done(s, [dl])
+    await run_imports()
+    [current] = [x for x in await items(c, imp, collection_id=playlist) if x["id"] == row["id"]]
+    assert (current["status"], current["nd_song_id"]) == ("done", "ndSecond")
+    assert env["state"]["playlists"]["pl1"]["songs"][0] == "ndSecond"
+
+
+@pytest.mark.parametrize("found", [True, False])
+async def test_download_all_searches_sources_for_existing_yandex_catalog_miss(env, monkeypatch, found):
+    from app.jobs import downloads
+    from app.providers.base import Candidate
+    from app.services import svc
+
+    c = env["client"]
+    imp = await prepared(c)
+    await c.post(f"/api/imports/{imp['id']}/start", json={"collection_ids": [imp["collections"][1]["id"]]})
+    await run_imports()
+    [row] = await items(c, imp, match="not_found")
+
+    candidate = Candidate(provider_id="9", page_url="https://audio.test/9", artist=NONE["artist"],
+                          title=NONE["title"], duration_s=NONE["duration_s"], provider="hitmos_fm")
+    svc.providers["hitmos_fm"] = FakeProvider("hitmos_fm", [candidate] if found else [])
+    attempted = []
+
+    async def finish(item_id, user_id, query, meta, candidates, stage, force):
+        attempted.extend(c.provider_id for c in candidates)
+        await downloads.update_item(item_id, status="done")
+        return True, ""
+
+    monkeypatch.setattr(downloads, "try_candidates", finish)
+    r = await c.post(f"/api/imports/{imp['id']}/download_all")
+    assert r.status_code == 200 and r.json()["stats"]["not_found"] == 0
+    [queued] = [x for x in await items(c, imp) if x["id"] == row["id"]]
+    [job] = [job for job in await jobs("download_item") if job.payload_json["item_id"] == queued["download_item_id"]]
+    await downloads.handle_download_item(job)
+    await run_imports()
+    [result] = [x for x in await items(c, imp) if x["id"] == row["id"]]
+    assert attempted == (["9"] if found else [])
+    assert (result["status"], result["match"]) == (("done", "exact") if found else ("not_found", "not_found"))
 
 
 async def test_second_import_reuses_the_matches(env):  # two whole imports: ~2x a scenario
@@ -515,12 +593,14 @@ async def test_profile_link(env):
     assert env["state"]["fetches"] == [(None, "ivan")]
 
 
-async def test_matching_verdicts(env):
+async def test_matching_verdicts(env, monkeypatch):
     from app.catalog.models import CatalogTrack
+    from app.config import get_settings
     from app.db import session_scope
     from app.imports.resolve import CatalogDown, resolve_track
     from app.services import svc
 
+    monkeypatch.setattr(get_settings().cfg.sources, "ru", ["hitmoz"])
     svc.deezer.more = [CatalogTrack(ref="dz:300", source="dz", id="300", title="Звезда по имени Солнце",
                                     artist="Кино", duration_s=225)]
     svc.providers["hitmoz"].cands = [cand("55", "https://cdn.test/x.mp3", title="Последний герой")]

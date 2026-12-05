@@ -39,12 +39,16 @@ def _caller() -> str:
     reading the frames of the current stack is safe (unlike the frames of coroutines parked by SQLAlchemy's greenlet,
     which may crash the interpreter)."""
     f = sys._getframe(1)
+    fallback = "?"
     while f is not None:
         name = f.f_code.co_filename
-        if "/app/" in name and not name.endswith("/app/db.py") and "site-packages" not in name:
+        module = f.f_globals.get("__name__", "")
+        if module.startswith("app.") and module != __name__:
             return f"{name.rsplit('/app/', 1)[-1]}:{f.f_lineno} {f.f_code.co_name}"
+        if fallback == "?" and module not in (__name__, "contextlib"):
+            fallback = f"{Path(name).name}:{f.f_lineno} {f.f_code.co_name}"
         f = f.f_back
-    return "?"
+    return fallback
 
 
 def _after_begin(session, _transaction, connection) -> None:

@@ -15,15 +15,18 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class SourcesCfg(BaseModel):
     # Russian tracks: official YouTube Music copies are often edited since the 2026 law, so they come last,
     # after SoundCloud and re-uploads by small channels
-    ru: list[str] = ["hitmoz", "hitmos_fm", "soundcloud", "yt_reupload", "ytdlp"]
-    # hitmoz first: a YouTube file opens only after the ad before the video (`ytdlp.MAX_AD_WAIT_S`)
-    default: list[str] = ["hitmoz", "ytdlp"]
+    ru: list[str] = ["hitmos_fm", "soundcloud", "yt_reupload", "ytdlp"]
+    default: list[str] = ["hitmos_fm", "ytdlp"]
     # Tried only by downloads, after regular sources fail; never part of page prefetch.
     download_fallback: list[str] = ["soundcloud"]
     # re-uploads by small channels: an explicit Russian track takes one when no copy above is known to be uncensored
     reuploads: list[str] = ["yt_reupload", "soundcloud"]
     # a source's files uploaded on or after the date are not taken by listening and downloads (the Files tab shows them)
     uploaded_before: dict[str, date] = {"soundcloud": date(2026, 5, 1)}
+
+    @property
+    def configured_providers(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys([*self.ru, *self.default, *self.download_fallback, *self.reuploads]))
 
 
 class HitmozCfg(BaseModel):

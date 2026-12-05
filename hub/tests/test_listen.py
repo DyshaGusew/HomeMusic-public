@@ -148,7 +148,8 @@ async def test_slow_listen_releases_auth_connection_before_resolving_and_allows_
 
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def choose(ref):
+    async def choose(ref, *, background=False):
+        assert not background
         entered.set()
         await release.wait()
         return Choice(ref=ref, kind="preview", artist="QA", title="Song", duration_s=214)
@@ -233,7 +234,7 @@ async def test_russian_track_takes_soundcloud_uploaded_before_the_cutoff_over_yo
 @pytest.mark.parametrize("picked", ["hitmoz", "ytdlp"])
 async def test_pick_outranked_by_a_new_source_order_is_picked_again(env, picked):
     from app import listen
-    from app.config import SourcesCfg, get_settings
+    from app.config import get_settings
     from app.services import svc
 
     c, hm, up = env["client"], env["hm"], env["hm"].client
@@ -246,7 +247,7 @@ async def test_pick_outranked_by_a_new_source_order_is_picked_again(env, picked)
     assert (await c.get("/api/listen", params={"ref": "dz:100"})).json()["provider"] == picked
     await listen.reset()
 
-    sources.ru = SourcesCfg().ru
+    sources.ru = ["hitmoz", "hitmos_fm", "soundcloud", "yt_reupload", "ytdlp"]
     sc = FakeProvider("soundcloud", [cand("sc", "https://cdn.test/good.mp3", provider="soundcloud")], client=up,
                       streams=False)
     svc.providers["soundcloud"] = sc
@@ -420,9 +421,18 @@ async def test_next_track_is_downloaded_ahead(env):
 
     c, hm, mock = env["client"], env["hm"], env["mock"]
     seen: list[str | None] = []
-    mock.route(host="h1.test").mock(side_effect=lambda req: seen.append(req.headers.get("range")) or ranged(req))
+    gate = asyncio.Event()
+    mock.route(host="h1.test").mock(
+        side_effect=lambda req: seen.append(req.headers.get("range")) or partway(req, 1000, gate=gate)
+    )
     hm.cands = [cand("1", "https://h1.test/a.mp3")]
-    r = await c.get("/api/listen", params={"ref": "dz:100", "ahead": 1})
+    request = asyncio.create_task(c.get("/api/listen", params={"ref": "dz:100", "ahead": 1, "wait": 1}))
+    try:
+        await settled(lambda: "dz:100" in listen._copies and listen._copies["dz:100"].have > 0)
+        assert not request.done()
+    finally:
+        gate.set()
+    r = await request
     assert r.status_code == 200 and r.json()["kind"] == "full"
     await settled(lambda: "dz:100" in listen._copies and listen._copies["dz:100"].done)
     assert listen._copies["dz:100"].prio.background  # loaded ahead: it gives way to played tracks
@@ -675,6 +685,31 @@ async def test_owned_track_plays_the_library_file(env, monkeypatch):
         await s.execute(update(Track).values(nd_song_id="nd7"))
     r = await c.get("/api/listen", params={"ref": "dz:100"})
     assert r.json()["kind"] == "library" and r.json()["nd_song_id"] == "nd7"
+
+
+async def test_catalog_link_plays_the_owned_song_when_deezer_is_down(env, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from app.db import session_scope
+    from app.models import Track
+    from app.services import svc
+
+    rel = "Кино/Группа крови.mp3"
+    path = env["music"] / "library" / rel
+    path.parent.mkdir(parents=True)
+    path.write_bytes(AUDIO)
+    async with session_scope() as s:
+        s.add(Track(uid="offline", path=rel, artist="Кино", title="Группа крови", duration_s=245,
+                    fingerprint="кино|группа крови", deezer_track_id="100", nd_song_id="ndOffline"))
+    lookup = AsyncMock(side_effect=RuntimeError("catalog offline"))
+    monkeypatch.setattr(svc.deezer, "get_track", lookup)
+
+    c = env["client"]
+    result = await c.get("/api/listen", params={"ref": "dz:100"})
+    assert result.status_code == 200 and result.json()["nd_song_id"] == "ndOffline"
+    audio = await c.get(result.json()["stream_url"], headers={"Range": "bytes=0-9"})
+    assert audio.status_code == 206 and audio.content == AUDIO[:10]
+    lookup.assert_not_awaited()
 
 
 async def test_library_song_of_a_mix_plays_its_file(env):

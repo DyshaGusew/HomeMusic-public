@@ -261,6 +261,7 @@ async def handle_download_item(job: Job) -> None:
         force = item.force
         user_id = item.user_id
     accept_anyway = bool(qj.get("accept_anyway"))
+    search_sources = bool((qj.get("import") or {}).get("search_sources"))
     q = TrackQuery(**qj["query"])
     meta: dict[str, Any] = dict(qj.get("meta") or {})
 
@@ -268,9 +269,9 @@ async def handle_download_item(job: Job) -> None:
 
     # 1. catalog record (needed for tags; without it only a user-picked candidate may be downloaded). A picked
     # re-upload is looked up too: names from its title ("Трек – Исполнитель (без цензуры)") make poor tags.
-    if not meta and not chosen:
+    if not meta and not chosen and not search_sources:
         meta = await resolve_catalog_meta(q) or {}
-    elif not meta and (chosen.get("extra") or {}).get("reupload"):
+    elif not meta and chosen and (chosen.get("extra") or {}).get("reupload"):
         if t := await resolve_catalog_track(q):
             q, meta = query_from_track(t), meta_from_catalog(t)
             qj["query"] = q.model_dump()
@@ -361,8 +362,12 @@ async def handle_download_item(job: Job) -> None:
                     continue
                 all_cands.extend(cands)
                 await update_item(item_id, candidates_json=[c.model_dump(mode="json") for c in all_cands[:MAX_SHOWN]])
-                if not meta or not cands:
-                    continue  # without a catalog record we only collect candidates for the user (PLAN 8.5.3)
+                if not cands or (not meta and not search_sources):
+                    continue
+                if search_sources:
+                    if classify(cands, mcfg) != "auto":
+                        continue
+                    cands = [c for c in cands if c.score >= mcfg.auto_threshold]
                 tries = cands[:MAX_TRIES_PER_PROVIDER]
                 if guard:
                     held += [c for c in tries if not trusted_original(c, mcfg)]
@@ -397,8 +402,12 @@ async def handle_download_item(job: Job) -> None:
     elif not all_cands:
         if errors and len(errors) >= len(providers):
             raise RuntimeError("все источники недоступны: " + "; ".join(errors))
+        if search_sources and errors:
+            raise RuntimeError("поиск не завершён: " + "; ".join(errors))
         await update_item(item_id, status="needs_review", error="Не найдено ни в одном источнике")
-    elif not meta:
+    elif search_sources and not last_reason:
+        await update_item(item_id, status="needs_review", error="Нет уверенного совпадения — выберите файл")
+    elif not meta and not search_sources:
         sure = classify(all_cands, get_settings().cfg.matching) == "auto"
         await update_item(item_id, status="needs_review",
                           error="Нет записи в каталоге — " + ("подтвердите файл" if sure else "выберите файл"))
@@ -592,6 +601,7 @@ _playlist_adds_lock = asyncio.Lock()
 
 @handler("nd_scan")
 async def handle_scan(job: Job) -> None:
+    passes = int((job.payload_json or {}).get("pass") or 0)
     async with _scan_lock:
         nd = admin_client()
         try:
@@ -605,22 +615,32 @@ async def handle_scan(job: Job) -> None:
         # items whose track is now visible in Navidrome are done
         rows = (
             await s.execute(
-                select(DownloadItem, Track.nd_song_id)
+                select(DownloadItem, Track.nd_song_id, Track.path)
                 .join(Track, Track.id == DownloadItem.track_id)
                 .where(DownloadItem.status == "importing")
             )
         ).all()
         done_items = []
-        for item, nd_id in rows:
+        waiting_items = []
+        for item, nd_id, path in rows:
             if nd_id:
                 item.status = "done"
+                item.error = None
                 done_items.append(item)
+            elif passes >= SCAN_PASSES:
+                exists = (get_settings().library_dir / path).is_file()
+                item.error = (
+                    "Файл сохранён, но Navidrome не добавил его в библиотеку"
+                    if exists else "Файл отсутствует в папке библиотеки"
+                )
+                waiting_items.append(item)
         await s.flush()
-        links = await item_links(s, done_items)
-        for item in done_items:
+        changed_items = [*done_items, *waiting_items]
+        links = await item_links(s, changed_items)
+        for item in changed_items:
             bus.publish(item.user_id, "download", item_out(item, links=links[item.id]).model_dump(mode="json"))
         mirrors = await star_liked(s, done_items)
-        await imports_done(s, done_items)
+        await imports_done(s, changed_items)
         await mixes_done(s, done_items)
         still = (
             await s.execute(select(func.count()).select_from(Track).where(Track.nd_song_id.is_(None)))
@@ -632,7 +652,6 @@ async def handle_scan(job: Job) -> None:
     # Navidrome may need another pass (file just landed while the scan was running) — a few, not forever: each pass is
     # a new job (its `attempts` start at 0), so the passes are counted in the payload. A file landing later enqueues
     # a scan of its own.
-    passes = int((job.payload_json or {}).get("pass") or 0)
     if passes < SCAN_PASSES:
         async with session_scope() as s:
             await enqueue(s, "nd_scan", {"pass": passes + 1}, delay_s=10)

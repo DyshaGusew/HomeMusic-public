@@ -43,13 +43,16 @@ def backup_hub_db() -> Path | None:
 
 
 async def smoke_test_providers() -> dict[str, str]:
-    """Search a well-known track on every provider; a parser that returns nothing means the layout changed."""
+    """Search a well-known track on configured providers, including Soulseek when enabled."""
     from app.providers.base import TrackQuery
     from app.services import svc
 
     q = TrackQuery(artist="Кино", title="Группа крови")
     out: dict[str, str] = {}
+    configured = get_settings().cfg.sources.configured_providers
     for name, p in svc.providers.items():
+        if name not in configured and name != "soulseek":
+            continue
         try:
             res = await p.search(q, limit=5)
             out[name] = f"ok ({len(res)})" if res else "EMPTY — возможно, сменилась вёрстка"

@@ -6,7 +6,11 @@ import asyncio
 import os
 from types import SimpleNamespace
 
+import pytest
+
 from app.api import system
+from app.config import AppConfig
+from app.services import svc
 
 INDEX = '<!doctype html><html><head><meta charset="UTF-8" />\n    <meta name="hm-build" content="{id}" />\n</head></html>'
 
@@ -42,3 +46,28 @@ def test_healthz_reports_web_build(tmp_path, monkeypatch):
     monkeypatch.setattr(system, "get_settings", lambda: SimpleNamespace(static_dir=tmp_path))
     out = asyncio.run(system.healthz())
     assert out.ok and out.navidrome and out.web_build == "b1"
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_provider_health_respects_configured_sources(tmp_path, monkeypatch, enabled):
+    from unittest.mock import AsyncMock
+
+    from app import housekeeping
+
+    cfg = AppConfig()
+    if enabled:
+        cfg.sources.default.append("hitmoz")
+    settings = SimpleNamespace(cfg=cfg, static_dir=tmp_path)
+    hitmoz = SimpleNamespace(health=AsyncMock(return_value={"ok": True}), search=AsyncMock(return_value=[object()]))
+    hitmos = SimpleNamespace(search=AsyncMock(return_value=[object()]))
+    monkeypatch.setattr(svc, "providers", {"hitmoz": hitmoz, "hitmos_fm": hitmos})
+    monkeypatch.setattr(system, "get_settings", lambda: settings)
+    monkeypatch.setattr(housekeeping, "get_settings", lambda: settings)
+    monkeypatch.setattr(system, "_navidrome_ok", AsyncMock(return_value=True))
+
+    out = await system.health(user=None)
+
+    assert out.providers["search"]["hitmos_fm"] == "ok (1)"
+    assert ("hitmoz" in out.providers["search"]) is enabled
+    assert ("hitmoz_domain" in out.providers) is enabled
+    assert hitmoz.health.await_count == hitmoz.search.await_count == int(enabled)

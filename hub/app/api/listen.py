@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -16,20 +17,24 @@ from app.models import User
 router = APIRouter(prefix="/api/listen", tags=["listen"])
 
 
-async def _choose(ref: str) -> listen.Choice:
+async def _choose(ref: str, *, background: bool = False) -> listen.Choice:
     try:
-        return await listen.choose(ref)
+        return await listen.choose(ref, background=background, probe=False)
     except listen.ListenError as e:
         raise HTTPException(e.status, str(e)) from e
 
 
 @router.get("", response_model=ListenOut)
-async def resolve(ref: str, ahead: bool = False, user: User = Depends(current_user)):
+async def resolve(ref: str, ahead: bool = False, wait: bool = False, q: str | None = None,
+                  user: User = Depends(current_user)):
     """Picks the file (may take a while: providers are searched), then the client plays `stream_url`. `ahead`: the
-    client plays it next — the Hub also downloads the file to its disk now, so the switch starts at once."""
-    c = await _choose(ref)
+    client plays it next — the Hub also downloads the file to its disk. `wait` holds the response until that copy
+    settles, allowing the client to load the queue in order."""
+    c = await _choose(ref, background=ahead)
     if ahead:
-        listen.load_ahead(c)
+        task = listen.load_light_ahead(c, q) if q in (listen.MOBILE, listen.MOBILE_AAC) else listen.load_ahead(c)
+        if wait and task is not None:
+            await asyncio.gather(asyncio.shield(task), return_exceptions=True)
     cand = c.candidate
     return ListenOut(
         ref=c.ref,

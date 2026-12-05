@@ -310,7 +310,7 @@ function Preview({ imp, onStarted }: { imp: ImportOut; onStarted: (r: ImportOut)
         </ModeCard>
         <ModeCard on={mode === 'full'} onClick={() => setMode('full')} title="Скачать всё">
           Около {tracksWord(est.tracks)}, ~{fmtSize(est.bytes)}
-          {st.free_bytes != null ? ` (свободно ${fmtSize(st.free_bytes)})` : ''}. Качается в фоне несколько часов, обычные загрузки идут первыми.
+          {st.free_bytes != null ? ` (свободно ${fmtSize(st.free_bytes)})` : ''}. Если трека нет в каталоге, Хаб ищет подходящий файл по источникам.
         </ModeCard>
         {mode === 'full' && lowSpace && <Notice kind="error">На диске не хватит места — выберите меньше или режим «Экономно».</Notice>}
         {mode === 'full' && albumsPicked && (
@@ -434,9 +434,14 @@ function Progress({ imp, onChange }: { imp: ImportOut; onChange: (r: ImportOut) 
       </ul>
 
       <div className="space-y-2 px-4 pt-4">
-        {imp.mode === 'economy' && st.waiting > 0 && (
+        {imp.mode === 'economy' && st.waiting > 0 && !(imp.source === 'yandex' && st.not_found > 0) && (
           <Button block icon="download" busy={busy === 'all'} onClick={() => run('all', () => api.importDownloadAll(imp.id), 'Остальное скачается в фоне')}>
             Скачать всё сейчас ({st.waiting})
+          </Button>
+        )}
+        {imp.source === 'yandex' && st.not_found > 0 && (imp.status === 'done' || imp.status === 'running') && (
+          <Button block icon="refresh" busy={busy === 'all'} onClick={() => run('all', () => api.importDownloadAll(imp.id), 'Хаб поищет треки в источниках')}>
+            {imp.mode === 'economy' ? 'Скачать всё и поискать пропущенные' : 'Поискать пропущенные треки'}
           </Button>
         )}
         {imp.status !== 'running' && (imp.has_token || imp.method === 'profile') && (
@@ -497,7 +502,9 @@ const MATCH_LABEL: Record<string, [string, string]> = {
 };
 
 function rowState(it: ImportItemOut): string {
+  if (it.status === 'done' && it.nd_song_id) return 'в библиотеке';
   if (it.status === 'waiting') return it.kind === 'track' ? 'скачается после прослушивания' : 'в каталоге';
+  if (it.status === 'queued' && it.download_status === 'importing') return it.error || 'ждём сканирования Navidrome';
   if (it.status === 'queued') return it.download_status === 'needs_review' ? 'выберите файл' : 'качается';
   if (it.status === 'failed') return it.error || 'не скачалось';
   if (it.status === 'pending') return 'сопоставляем…';
@@ -525,9 +532,9 @@ export function ImportItemsPage({ id, collectionId, match, status }: { id: numbe
       );
     } else if (canPlay() && from.nd_song_id) {
       playList(playable, (x) => x.nd_song_id, from);
-    } else if (from.ref) {
-      const queue = playable.filter((x) => !x.nd_song_id && x.ref).map(listenItem);
-      listen(listenItem(from), queue);
+    } else {
+      const queue = canPlay() ? playable.filter((x) => !x.nd_song_id) : playable;
+      if (queue.includes(from)) listen(listenItem(from), queue.map(listenItem));
     }
   };
   const pick = async (it: ImportItemOut) => {
@@ -544,10 +551,10 @@ export function ImportItemsPage({ id, collectionId, match, status }: { id: numbe
         sub={res.data ? `${res.data.total} ${plural(res.data.total, ['строка', 'строки', 'строк'])}` : undefined}
         back={`/import/${id}`}
         right={
-          canPlayAll() && playable.length ? <IconButton icon="play" label="Слушать все" onClick={() => play(playable[0])} className="!text-accent" /> : undefined
+          playable.length ? <IconButton icon="play" label="Слушать все" onClick={() => play(playable[0])} className="!text-accent" /> : undefined
         }
       />
-      {match === 'not_found' && <p className="px-4 pb-2 text-sm text-muted">Таких треков нет в каталоге. Нажмите «Выбрать файл» — Хаб поищет по источникам, а вы выберете подходящий.</p>}
+      {match === 'not_found' && <p className="px-4 pb-2 text-sm text-muted">Хаб пока не нашёл подходящий файл. Можно поискать и выбрать его вручную.</p>}
       {match === 'probable' && <p className="px-4 pb-2 text-sm text-muted">Похоже, но не наверняка (другая длительность или версия). Если трек не тот — выберите файл сами.</p>}
       {res.loading ? (
         <SkeletonRows />
@@ -573,13 +580,17 @@ export function ImportItemsPage({ id, collectionId, match, status }: { id: numbe
   );
 }
 
-const listenItem = (x: ImportItemOut): ListenTrack => ({ ref: x.ref as string, title: x.title, artist: x.artist, cover_url: x.cover_url, duration_s: x.duration_s });
+const listenItem = (x: ImportItemOut): ListenTrack => ({
+  ref: x.nd_song_id ? `nd:${x.nd_song_id}` : x.ref as string,
+  nd_song_id: x.nd_song_id,
+  title: x.title, artist: x.artist, album: x.album ?? undefined, cover_url: x.cover_url, duration_s: x.duration_s,
+});
 
 /** `review`: a part of the report — a probable match offers to pick the file (in a collection it plays). */
 function ItemRow({ n, it, review, busy, onPlay, onPick }: { n: number; it: ImportItemOut; review: boolean; busy: boolean; onPlay?: () => void; onPick: () => void }) {
   const [label, tone] = MATCH_LABEL[it.match ?? ''] ?? ['', ''];
   const state = rowState(it);
-  const needsPick = it.kind === 'track' && (it.status === 'not_found' || it.status === 'failed' || (review && it.match === 'probable' && it.status !== 'queued'));
+  const needsPick = it.kind === 'track' && (it.status === 'not_found' || it.status === 'failed' || (review && it.match === 'probable' && it.status === 'waiting'));
   const href = it.kind === 'album' && it.ref ? `/album/${encodeURIComponent(it.ref)}` : it.kind === 'artist' && it.ref ? `/artist/${encodeURIComponent(it.ref)}` : it.download_item_id ? `/downloads/${it.download_item_id}` : null;
   const inner = (
     <>
@@ -604,7 +615,12 @@ function ItemRow({ n, it, review, busy, onPlay, onPick }: { n: number; it: Impor
       ) : (
         <div className="flex min-w-0 flex-1 items-center gap-3">{inner}</div>
       )}
-      {it.kind === 'track' && (it.ref?.startsWith('dz:') || it.nd_song_id) && <TrackMenuButton track={{ title: it.title, artist: it.artist, ref: it.ref, nd_song_id: it.nd_song_id }} />}
+      {it.kind === 'track' && (it.ref?.startsWith('dz:') || it.nd_song_id) && (
+        <TrackMenuButton
+          track={{ title: it.title, artist: it.artist, ref: it.ref, nd_song_id: it.nd_song_id }}
+          extra={it.status === 'done' && href ? [{ icon: 'refresh', label: 'Выбрать другую версию', onClick: () => navigate(href) }] : undefined}
+        />
+      )}
       {needsPick ? (
         <Button small busy={busy} onClick={onPick}>
           Выбрать файл
@@ -612,9 +628,9 @@ function ItemRow({ n, it, review, busy, onPlay, onPick }: { n: number; it: Impor
       ) : onPlay ? (
         !canPlay() && !it.nd_song_id && it.ref ? (
           <ListenButton track={{ ref: it.ref, title: it.title }} onListen={onPlay} />
-        ) : canPlay() ? (
+        ) : (
           <IconButton icon="play" label={`Слушать «${it.title}»`} onClick={onPlay} className="!text-accent" />
-        ) : null
+        )
       ) : null}
     </li>
   );

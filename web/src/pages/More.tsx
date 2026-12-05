@@ -6,6 +6,7 @@ import { useSession } from '../lib/session';
 import { Icon, type IconName } from '../components/Icon';
 import { PageHeader, Spinner, cx } from '../components/ui';
 import { useAsync } from '../lib/hooks';
+import { savesData, setSaveData } from '../lib/listen';
 import { notifyPermission, requestNotifyPermission, type NotifyPermission } from '../lib/notify';
 import { Link } from '../lib/router';
 import { setSmartEnabled, useSmartEnabled } from '../lib/smartShuffle';
@@ -28,6 +29,7 @@ export function MorePage() {
   const [perm, setPerm] = useState<NotifyPermission>(notifyPermission);
   const [canInstall, setCanInstall] = useState(!!deferredInstall);
   const smart = useSmartEnabled();
+  const [saveTraffic, setSaveTraffic] = useState(savesData);
   const standalone = window.matchMedia('(display-mode: standalone)').matches;
 
   useEffect(() => {
@@ -82,6 +84,14 @@ export function MorePage() {
       </div>
 
       <ul className="mx-4 overflow-hidden rounded-xl bg-surface">
+        {STANDALONE && (
+          <Item icon="download" title="Экономия трафика" sub="Облегчённый звук и предзагрузка одного следующего трека"
+            onClick={() => {
+              setSaveData(!saveTraffic);
+              setSaveTraffic(!saveTraffic);
+            }}
+            right={<Switch on={saveTraffic} />} />
+        )}
         {STANDALONE && <Item icon="sparkle" to="/assistant" title="Ассистент" sub="Скриншот, список или просьба — найдёт и скачает" />}
         {STANDALONE && (
           <Item

@@ -75,7 +75,8 @@ async def _owned(s: AsyncSession, raw: dict[str, Any], ref: str | None = None) -
 
 async def catalog_track(raw: dict[str, Any]) -> Resolution:
     """Deezer first; a track Deezer lacks may be found on hitmoz (never `exact`: no curated metadata)."""
-    cfg = get_settings().cfg.matching
+    settings = get_settings().cfg
+    cfg = settings.matching
     artist, title = raw.get("artist") or "", raw.get("title") or ""
     main = (raw.get("artists") or [artist])[0]
     base, version = split_version(title)
@@ -97,7 +98,7 @@ async def catalog_track(raw: dict[str, Any]) -> Resolution:
         verdict = VERDICT[classify_scores([x[1].total for x in best], cfg)]
         if verdict != "not_found":
             return Resolution(verdict, best[0][0].ref, round(best[0][1].total, 3))
-    if (hm := svc.providers.get("hitmoz")) is not None:
+    if "hitmoz" in settings.sources.configured_providers and (hm := svc.providers.get("hitmoz")) is not None:
         q = TrackQuery(artist=main, title=title, album=raw.get("album"), duration_s=raw.get("duration_s"))
         search_title = title if version_kind(version) else base or title
         try:

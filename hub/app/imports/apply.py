@@ -15,7 +15,7 @@ import asyncio
 import logging
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.catalog.models import split_ref
@@ -80,7 +80,7 @@ async def decide(s: AsyncSession, imp: Import, it: ImportItem, kind: str, r: Res
         return
     if it.match == "owned":
         it.status = "done"
-    elif it.match == "not_found":
+    elif it.match == "not_found" and not (imp.source == "yandex" and imp.mode == "full"):
         it.status = "not_found"
     elif imp.mode == "full":
         await queue_track(s, imp, it, kind)
@@ -116,25 +116,36 @@ async def new_download(s: AsyncSession, imp: Import, query_json: dict[str, Any],
 
 async def queue_track(s: AsyncSession, imp: Import, it: ImportItem, kind: str, *,
                       priority: int = PRIORITY_IMPORT) -> bool:
-    """Download a matched track (once per import: a song in likes and in a playlist is one download)."""
-    if not it.ref:
+    """Queue one download per import track, shared by its likes and playlist rows."""
+    search_sources = imp.source == "yandex" and it.match == "not_found" and not it.ref
+    if not it.ref and not search_sources:
         return False
+    if search_sources:
+        it.match = None
+    same_track = ImportItem.ref == it.ref if it.ref else (
+        (ImportItem.external_id == it.external_id) & ImportItem.ref.is_(None))
     twin = (await s.execute(
-        select(ImportItem.download_item_id).where(ImportItem.import_id == imp.id, ImportItem.ref == it.ref,
-                                                  ImportItem.download_item_id.is_not(None)).limit(1)
+        select(ImportItem.download_item_id).join(ImportCollection, ImportCollection.id == ImportItem.collection_id)
+        .where(ImportItem.import_id == imp.id, ImportItem.id != it.id, same_track,
+               ImportCollection.kind.in_(("likes", "playlist")), ImportItem.status.in_(("queued", "done")),
+               ImportItem.download_item_id.is_not(None)).limit(1)
     )).scalar_one_or_none()
     if twin is not None:
         it.download_item_id, it.status = twin, "queued"
         return True
     raw = it.raw_json or {}
-    src, id_ = split_ref(it.ref)
-    meta: dict[str, Any] = {"track_ref": it.ref}
+    src, id_ = split_ref(it.ref) if it.ref else ("", "")
+    meta: dict[str, Any] = {"track_ref": it.ref} if it.ref else {
+        key: raw[key] for key in ("album", "cover_url") if raw.get(key)
+    }
     if src == "dz":
         meta["deezer_track_id"] = id_
     if raw.get("artists"):
         meta["artists"] = raw["artists"]
     qj: dict[str, Any] = {"query": track_query(raw).model_dump(), "meta": meta,
                           "import": {"id": imp.id, "item": it.id}}
+    if search_sources:
+        qj["import"]["search_sources"] = True
     dl = await new_download(s, imp, qj, priority)
     it.download_item_id, it.status = dl.id, "queued"
     return True
@@ -183,12 +194,25 @@ async def refresh_items(s: AsyncSession, imp: Import) -> None:
     """Rows follow their downloads; a waiting row whose track got into the library (♥, a search) is done."""
     rows = (await s.execute(
         select(ImportItem, DownloadItem).join(DownloadItem, DownloadItem.id == ImportItem.download_item_id)
-        .where(ImportItem.import_id == imp.id, ImportItem.status == "queued"))).all()
+        .where(ImportItem.import_id == imp.id,
+               or_(ImportItem.status == "queued",
+                   and_(ImportItem.status.in_(("failed", "not_found")), DownloadItem.status == "done"),
+                   and_(ImportItem.status == "done", DownloadItem.status == "done",
+                        DownloadItem.track_id.is_not(None),
+                        ImportItem.track_id.is_distinct_from(DownloadItem.track_id)))))).all()
     for it, dl in rows:
         if dl.status == "done":
             it.status, it.track_id = "done", dl.track_id or it.track_id
+            if it.match is None or ((dl.query_json.get("import") or {}).get("search_sources")
+                                    and it.match in ("not_found", "probable")):
+                it.match = "exact"
         elif dl.status in ("failed", "needs_review", "cancelled"):
             it.status = "failed"
+            if it.match is None and dl.status == "needs_review":
+                if dl.candidates_json:
+                    it.match = "probable"
+                else:
+                    it.status = it.match = "not_found"
     albums = (await s.execute(select(ImportItem).join(ImportCollection, ImportCollection.id == ImportItem.collection_id)
                               .where(ImportItem.import_id == imp.id, ImportItem.status == "queued",
                                      ImportCollection.kind == "albums"))).scalars().all()

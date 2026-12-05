@@ -7,6 +7,7 @@ import { Button, ErrorState, Field, Loading, Notice, PageHeader, ProgressBar, Se
 import { useHubEvent } from '../lib/events';
 import { DOWNLOAD_ACTIVE, fmtWhen, providerLabel, warningText } from '../lib/format';
 import { useAsync } from '../lib/hooks';
+import { listen } from '../lib/listen';
 import { canPlay, playSongs } from '../lib/player';
 import { Link } from '../lib/router';
 import { attempt } from '../lib/ui';
@@ -64,7 +65,7 @@ export function DownloadDetailPage({ id }: { id: number }) {
 
   return (
     <div>
-      <PageHeader title={item.title} sub={item.artist} back="/downloads" up />
+      <PageHeader title={item.title} sub={item.artist} back={item.import_id ? `/import/${item.import_id}` : '/downloads'} up />
       <div className="space-y-3 px-4 pb-2">
         <div className="card space-y-2 p-4">
           <div className="flex flex-wrap items-center gap-2">
@@ -88,9 +89,15 @@ export function DownloadDetailPage({ id }: { id: number }) {
           )}
           <div className="flex flex-wrap gap-2 pt-1">
             {active ? (
-              <Button small variant="danger" icon="x" busy={busy === 'cancel'} onClick={() => run('cancel', () => api.cancel(item.id))}>
-                Отменить
-              </Button>
+              item.status === 'importing' && item.error && item.track_id ? (
+                <Button small icon="refresh" busy={busy === 'scan'} onClick={() => run('scan', () => api.retry(item.id))}>
+                  Повторить сканирование
+                </Button>
+              ) : (
+                <Button small variant="danger" icon="x" busy={busy === 'cancel'} onClick={() => run('cancel', () => api.cancel(item.id))}>
+                  Отменить
+                </Button>
+              )
             ) : (
               item.status !== 'done' && (
                 <>
@@ -116,8 +123,13 @@ export function DownloadDetailPage({ id }: { id: number }) {
                 </>
               )
             )}
-            {item.status === 'done' && item.nd_song_id && canPlay() && (
-              <Button small variant="primary" icon="play" onClick={() => playSongs([item.nd_song_id as string])}>
+            {item.status === 'done' && item.nd_song_id && (
+              <Button small variant="primary" icon="play" onClick={() => {
+                const songId = item.nd_song_id;
+                if (!songId) return;
+                if (canPlay()) playSongs([songId]);
+                else listen({ ref: `nd:${songId}`, nd_song_id: songId, title: item.title, artist: item.artist, album: item.album ?? undefined });
+              }}>
                 Слушать
               </Button>
             )}
@@ -136,7 +148,7 @@ export function DownloadDetailPage({ id }: { id: number }) {
           </div>
         )}
 
-        {item.status !== 'done' && (
+        {!active && (
           <form onSubmit={submitUrl} className="card space-y-2 p-4">
             <Field label="Своя ссылка">
               <input
@@ -149,7 +161,7 @@ export function DownloadDetailPage({ id }: { id: number }) {
               />
             </Field>
             <Button type="submit" small variant="primary" icon="link" busy={busy === 'url'} disabled={!url.trim()}>
-              Скачать по ссылке
+              {item.status === 'done' ? 'Скачать другую версию по ссылке' : 'Скачать по ссылке'}
             </Button>
           </form>
         )}
@@ -171,8 +183,8 @@ export function DownloadDetailPage({ id }: { id: number }) {
                       isChosen ? (
                         <span className="text-sm text-accent">Выбран</span>
                       ) : (
-                        <Button small icon="download" busy={busy === `c${i}`} disabled={busy !== null} onClick={() => run(`c${i}`, () => api.retry(item.id, { candidate_index: i }))}>
-                          Скачать этот
+                        <Button small icon="download" busy={busy === `c${i}`} disabled={active || busy !== null} onClick={() => run(`c${i}`, () => api.retry(item.id, { candidate_index: i }))}>
+                          {item.status === 'done' ? 'Скачать эту версию' : 'Скачать этот'}
                         </Button>
                       )
                     }

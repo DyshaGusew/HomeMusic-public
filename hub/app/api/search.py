@@ -118,7 +118,8 @@ async def search(q: str = Query(min_length=1), user: User = Depends(current_user
         except Exception as e:
             log.warning("deezer search failed: %r", e)
             out.errors.append("Каталог Deezer недоступен")
-    if (res is None or not (res.artists or res.tracks)) and has_cyrillic(q) and svc.hitmoz_catalog is not None:
+    if ((res is None or not (res.artists or res.tracks)) and has_cyrillic(q)
+            and "hitmoz" in get_settings().cfg.sources.ru and svc.hitmoz_catalog is not None):
         try:
             artists = await svc.hitmoz_catalog.search_artists(q)
             res = SearchResults(artists=artists, albums=res.albums if res else [], tracks=res.tracks if res else [])
@@ -163,9 +164,11 @@ async def search_providers(q: str = Query(min_length=1), provider: str | None = 
     artist, _, title = q.partition(" - ")
     tq = TrackQuery(artist=artist.strip() if title else q.strip(), title=title.strip() if title else "")
     reuploads = {p.name for p in svc.reupload_providers()}
+    configured = get_settings().cfg.sources.configured_providers
     # Soulseek only when asked by name: a search there takes seconds, its files are for downloads
     names = [provider] if provider else [
-        n for n in svc.providers if n != "soulseek" and (group is None or (n in reuploads) == (group == "reuploads"))
+        n for n in configured
+        if n != "soulseek" and (group is None or (n in reuploads) == (group == "reuploads"))
     ]
     out = ProviderSearchOut()
 

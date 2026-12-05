@@ -67,7 +67,8 @@ async def health(user: User = Depends(admin_user)):
 
     providers: dict = {}
     hitmoz = svc.providers.get("hitmoz")
-    if hitmoz is not None and hasattr(hitmoz, "health"):
+    if ("hitmoz" in get_settings().cfg.sources.configured_providers
+            and hitmoz is not None and hasattr(hitmoz, "health")):
         try:
             providers["hitmoz_domain"] = await hitmoz.health()
         except Exception as e:

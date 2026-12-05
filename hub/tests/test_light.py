@@ -27,7 +27,8 @@ def fake_encoder(monkeypatch):
     st = SimpleNamespace(gate=None, running=0, peak=0, calls=[])
 
     async def fake_probe(path, timeout=60):
-        return SimpleNamespace(bitrate_kbps=320 if "heavy" in str(path) else 141)
+        return SimpleNamespace(bitrate_kbps=320 if "heavy" in str(path) else 141,
+                               codec="opus" if path.suffix == ".opus" else "mp3")
 
     async def fake_ffmpeg(src, out):
         st.calls.append(src)
@@ -36,7 +37,8 @@ def fake_encoder(monkeypatch):
         try:
             if st.gate is not None:
                 await st.gate.wait()
-            out.write_bytes(b"OggS" + src.read_bytes()[: src.stat().st_size // 2])
+            header = b"ftyp" if out.name.endswith(".m4a.part") else b"OggS"
+            out.write_bytes(header + src.read_bytes()[: src.stat().st_size // 2])
         finally:
             st.running -= 1
 
@@ -72,6 +74,20 @@ def test_ffmpeg_makes_opus_160_without_tags():
     joined = " ".join(args)
     assert "-c:a libopus -b:a 160k -vbr on" in joined and "-map_metadata -1" in joined and "-vn" in args
     assert "+bitexact" in joined and args[-1] == "out.opus"
+
+
+async def test_browser_aac_ahead_is_ready_for_range_requests(env, fake_encoder):
+    c = env["client"]
+    await song(env, "plain.opus", "browser")
+    options = {"ref": "nd:browser", "q": "mobile-aac"}
+    r = await c.get("/api/listen", params={**options, "ahead": 1, "wait": 1})
+    assert r.status_code == 200 and len(fake_encoder.calls) == 1
+    r = await c.get("/api/listen/stream", params=options, headers={"Range": "bytes=0-3"})
+    assert r.status_code == 206 and r.headers[VARIANT] == light.LIGHT
+    assert r.headers["content-type"].startswith("audio/mp4") and r.content == b"ftyp"
+    original = await c.get("/api/listen/stream", params={"ref": "nd:browser", "q": "mobile"})
+    assert original.headers[VARIANT] == light.ORIGINAL and original.content == AUDIO
+    assert len(fake_encoder.calls) == 1
 
 
 async def test_heavy_song_is_served_as_an_opus_copy_with_size_and_range(env, fake_encoder):

@@ -122,15 +122,15 @@ async def stats(s: AsyncSession, imp: Import, colls: list[ImportCollection]) -> 
             out.probable += 1
         elif match == "not_found":
             out.not_found += 1
+        elif match is None:
+            out.pending += 1
         # where it is
         if status == "done":
             out.done += 1
             continue
         out.to_download += 1
         out.est_bytes += (raw.get("duration_s") or DEFAULT_DURATION_S) * BYTES_PER_S
-        if status == "pending":
-            out.pending += 1
-        elif status == "waiting":
+        if status == "waiting":
             out.waiting += 1
         elif status == "queued":
             out.downloading += 1
@@ -538,11 +538,14 @@ async def handle_finish(job: Job) -> None:
 
 
 async def download_all(s: AsyncSession, imp: Import) -> int:
-    """Economy → full: what waits for a listen is downloaded now."""
+    """Queue waiting tracks and retry Yandex tracks that need a source search."""
     imp.mode = "full"
+    ready = ImportItem.status == "waiting"
+    if imp.source == "yandex":
+        ready |= (ImportItem.status == "not_found") & ImportCollection.kind.in_(TRACK_KINDS)
     rows = (await s.execute(
         select(ImportItem, ImportCollection).join(ImportCollection, ImportCollection.id == ImportItem.collection_id)
-        .where(ImportItem.import_id == imp.id, ImportItem.status == "waiting"))).all()
+        .where(ImportItem.import_id == imp.id, ready))).all()
     n = 0
     for it, coll in rows:
         if coll.kind == "albums":

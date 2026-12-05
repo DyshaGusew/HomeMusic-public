@@ -4,9 +4,8 @@ sources:
   # Order of providers for downloads and listening. "ru" is used when artist/title contains Cyrillic, the user asked
   # for ru, or the release is a CIS one. Official YouTube Music copies of Russian tracks are often edited since the
   # 2026 law, so for them YouTube comes last: SoundCloud and re-uploads by small channels go first.
-  ru: [hitmoz, hitmos_fm, soundcloud, yt_reupload, ytdlp]
-  # hitmoz first: a YouTube file opens only after the ad before the video (seconds of waiting)
-  default: [hitmoz, ytdlp]
+  ru: [hitmos_fm, soundcloud, yt_reupload, ytdlp]
+  default: [hitmos_fm, ytdlp]
   # A source's files uploaded on or after the date aren't taken by downloads and listening (the Files tab shows them).
   uploaded_before: {soundcloud: 2026-05-01}
   # Full-file fallback after regular sources fail (e.g. YouTube asks to sign in). Downloads and playback;

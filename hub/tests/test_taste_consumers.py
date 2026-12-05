@@ -60,10 +60,14 @@ def test_v2_calendar_rest_uses_last_heard_not_last_start_or_skip():
     assert [x.ref for x in build.favorites(p)] == [t.ref]
     assert build.keep(cand(1), p, get_settings().cfg.mixes)
     t.last_heard = NOW - timedelta(days=2)
-    assert not build.keep(cand(1), p, get_settings().cfg.mixes)
+    liked_candidate = cand(1)
+    assert build.keep(liked_candidate, p, get_settings().cfg.mixes)
+    assert liked_candidate.liked_last_heard == t.last_heard
     assert not build.favorites(p)
+    t.liked = False
+    assert not build.keep(cand(1), p, get_settings().cfg.mixes)
     t.last_heard = NOW - timedelta(days=61)
-    t.score, t.album_liked, t.liked = -1, True, False
+    t.score, t.album_liked = -1, True
     assert [x.ref for x in build.stash(p)] == [t.ref]
     t.last_heard = NOW - timedelta(days=59)
     assert not build.stash(p)

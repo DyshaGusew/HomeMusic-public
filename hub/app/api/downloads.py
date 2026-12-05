@@ -14,7 +14,7 @@ from app.auth import current_user, user_navidrome
 from app.catalog.models import split_ref
 from app.db import get_session
 from app.events import bus
-from app.jobs.downloads import create_items, item_links, item_out, item_ref
+from app.jobs.downloads import create_items, enqueue_scan, item_links, item_out, item_ref
 from app.jobs.queue import enqueue, notify
 from app.library.owned import ACTIVE_STATUSES, find_existing, quiet
 from app.models import DownloadBatch, DownloadItem, Job, PendingPlaylistAdd, User
@@ -264,31 +264,56 @@ async def candidate_from_url(url: str, q: TrackQuery) -> Candidate:
 async def retry(item_id: int, body: RetryIn, user: User = Depends(current_user),
                 s: AsyncSession = Depends(get_session, scope="function")):
     item = await _own_item(s, user, item_id)
-    if item.status in ("searching", "downloading", "tagging", "importing"):
+    if (item.status == "importing" and item.track_id and item.error
+            and body.candidate_index is None and not body.url and not body.accept_anyway):
+        item.error = None
+        await enqueue_scan(s)
+        out = item_out(item, links=(await item_links(s, [item]))[item.id])
+        await s.commit()
+        notify()
+        bus.publish(user.id, "download", out.model_dump(mode="json"))
+        return out
+    if item.status in ACTIVE_STATUSES:
         raise HTTPException(409, "Загрузка ещё идёт")
+    previous_status, previous_update = item.status, item.updated_at
     qj = dict(item.query_json or {})
+    chosen = item.chosen_candidate_json
     if body.candidate_index is not None:
         cands = item.candidates_json or []
         if not 0 <= body.candidate_index < len(cands):
             raise HTTPException(400, "Нет такого варианта")
-        item.chosen_candidate_json = cands[body.candidate_index]
+        chosen = cands[body.candidate_index]
         qj.pop("accept_anyway", None)
     elif body.url:
         q = TrackQuery(**item.query_json["query"])
-        item.chosen_candidate_json = (await candidate_from_url(body.url, q)).model_dump(mode="json")
+        chosen = (await candidate_from_url(body.url, q)).model_dump(mode="json")
         qj.pop("accept_anyway", None)
     elif body.accept_anyway:
-        if not item.chosen_candidate_json:
+        if not chosen:
             raise HTTPException(400, "Нет выбранного файла")
         qj["accept_anyway"] = True
     else:
-        item.chosen_candidate_json = None
+        chosen = None
         qj.pop("accept_anyway", None)
-    item.query_json = qj
-    item.status = "queued"
-    item.error = None
-    item.progress = 0
-    await enqueue(s, "download_item", {"item_id": item.id})
+    item = await s.scalar(
+        update(DownloadItem)
+        .where(DownloadItem.id == item_id, DownloadItem.status == previous_status,
+               DownloadItem.updated_at == previous_update)
+        .values(status="queued", query_json=qj, chosen_candidate_json=chosen, track_id=None,
+                error=None, progress=0, warnings=[], provider=None)
+        .returning(DownloadItem)
+        .execution_options(populate_existing=True)
+    )
+    if item is None:
+        raise HTTPException(409, "Состояние загрузки изменилось")
+    pending = await s.scalar(select(Job.status).where(
+        Job.kind == "download_item", Job.status.in_(("queued", "running")),
+        func.json_extract(Job.payload_json, "$.item_id") == item_id,
+    ).order_by((Job.status == "running").desc()).limit(1))
+    if pending is None:
+        await enqueue(s, "download_item", {"item_id": item_id})
+    elif pending == "running":
+        raise HTTPException(409, "Предыдущая загрузка ещё завершается")
     await s.commit()
     notify()
     out = item_out(item)

@@ -2,6 +2,7 @@ import { useSyncExternalStore } from 'react';
 import { api, errorMessage, isAbort, listenStreamUrl } from '../api/client';
 import type { LaunchOrigin, ListenOut } from '../api/types';
 import { startDownload } from './actions';
+import { STANDALONE } from './embedded';
 import { hubEvents } from './events';
 import { NATIVE_PLAYING_EVENT, canPlayAll, pauseNative, webPlayerShown } from './player';
 import { listeningAccount, newEventId, newLaunch, playEvent, routeContext, type Launch } from './plays';
@@ -150,7 +151,29 @@ let audio: HTMLAudioElement | null = null;
 export const listenAudio = (): HTMLAudioElement | null => audio;
 let pendingSeek = 0;
 let resolving: AbortController | null = null;
-let prefetching: { ref: string; ctl: AbortController } | null = null;
+let prefetching: { key: string } | null = null;
+let prefetchRequest = Promise.resolve();
+const PREFETCH_TRACKS = 5;
+const LOCAL_PREFETCH_MAX = 8 * 1024 ** 2;
+const SAVING_PREFETCH_MAX = 2 * 1024 ** 2;
+const SAVE_DATA_KEY = 'hm-web-save-data';
+const localPrefetched = new Map<string, Blob>();
+let localPrefetchRequest: AbortController | null = null;
+let playingObjectUrl: string | null = null;
+let saveData = STANDALONE;
+try { saveData = STANDALONE && localStorage.getItem(SAVE_DATA_KEY) !== 'off'; } catch { /* storage is optional */ }
+
+export function savesData() {
+  return saveData;
+}
+
+export function setSaveData(enabled: boolean) {
+  saveData = enabled;
+  try { localStorage.setItem(SAVE_DATA_KEY, enabled ? 'on' : 'off'); } catch { /* storage is optional */ }
+  stopPrefetch();
+  localPrefetched.clear();
+  prefetchNext();
+}
 /** Seconds into a track after which ⏮ restarts it instead of going to the previous one. */
 const RESTART_AFTER_S = 3;
 /** Left after this share of a track: it counts as played to the end (`finish`), earlier — `skip`. */
@@ -317,6 +340,7 @@ function el(): HTMLAudioElement {
     set({ phase: 'playing', error: null });
     refreshInfo();
     reportStart();
+    prefetchNext();
     if (played?.started && played.anchor === null) played.anchor = performance.now();
   });
   const suspendClock = () => { if (played?.started) { accrue(played); played.anchor = null; checkpoint(); } };
@@ -326,15 +350,18 @@ function el(): HTMLAudioElement {
   });
   a.addEventListener('waiting', () => {
     suspendClock();
+    stopPrefetch();
     if (state.phase === 'playing') set({ phase: 'loading' });
   });
   // Pauses from outside (audio focus, lock screen); switching tracks also fires one, during 'resolving'.
   a.addEventListener('pause', () => {
     suspendClock();
+    stopPrefetch();
     if (!a.ended && (state.phase === 'playing' || state.phase === 'loading')) set({ phase: 'paused' });
   });
   // the same element plays on: it was unlocked by the first tap, so the next track may start without one
   a.addEventListener('ended', () => {
+    stopPrefetch();
     reportEnd(true);
     if (state.repeat === 'one') start(state.queue, state.index, true);
     else if (hasNext(state)) start(state.queue, state.index + 1, true);
@@ -342,6 +369,7 @@ function el(): HTMLAudioElement {
     else set({ phase: 'ended' });
   });
   a.addEventListener('error', () => {
+    stopPrefetch();
     if (a.getAttribute('src')) { reportEnd(false, true); set({ phase: 'error', error: state.error ?? 'Не удалось воспроизвести' }); }
   });
   // the app's player started: one player on screen, so this one closes (the app shows its own again)
@@ -369,13 +397,18 @@ function start(queue: readonly ListenTrack[], index: number, auto = false, posit
   resolving = ctl;
   pendingSeek = position;
   set({ track, queue, index, context: listContext, phase: autoplay ? 'resolving' : 'paused', info: null, error: null, position, duration: track.duration_s ?? 0 });
-  a.src = listenStreamUrl(track.ref);
+  stopPrefetch();
+  const quality = saveData ? 'mobile-aac' : undefined;
+  const cached = localPrefetched.get(track.ref);
+  localPrefetched.delete(track.ref);
+  const previousUrl = playingObjectUrl;
+  playingObjectUrl = cached ? URL.createObjectURL(cached) : null;
+  a.preload = saveData ? 'metadata' : 'auto';
+  a.src = playingObjectUrl ?? listenStreamUrl(track.ref, quality);
+  if (previousUrl) URL.revokeObjectURL(previousUrl);
   if (autoplay) play(a);
   else a.load();
   mediaSession(track);
-  // the prefetch of this very track (it was next) is the request to wait for: don't abort it
-  if (prefetching?.ref !== track.ref) prefetching?.ctl.abort();
-  prefetching = null;
   api.listen(track.ref, ctl.signal).then(
     (info) => {
       if (resolving !== ctl) return;
@@ -405,17 +438,71 @@ function refreshInfo() {
   );
 }
 
-/** Asks the Hub to pick the next track's file now (it remembers the pick) and download it to its disk after the
- * playing one's (`ahead`), so the switch to it starts at once. */
+/** Warm the next files on the Hub one at a time while playback can continue. */
 function prefetchNext() {
-  const nextTrack = state.queue[state.index + 1] ?? (state.repeat === 'all' && !onWave() ? state.queue[0] : undefined);
-  if (!nextTrack || prefetching?.ref === nextTrack.ref) return;
-  prefetching?.ctl.abort();
-  const ctl = new AbortController();
-  prefetching = { ref: nextTrack.ref, ctl };
-  api.listen(nextTrack.ref, ctl.signal, true).catch(() => {
-    /* the track itself will show the error when it is reached */
+  if (state.phase !== 'playing' || state.repeat === 'one') {
+    stopPrefetch();
+    return;
+  }
+  const count = saveData ? 1 : PREFETCH_TRACKS;
+  const quality = saveData ? 'mobile-aac' : undefined;
+  const upcoming = state.queue.slice(state.index + 1, state.index + 1 + count);
+  if (state.repeat === 'all' && !onWave() && upcoming.length < count) {
+    upcoming.push(...state.queue.slice(0, Math.min(state.index, count - upcoming.length)));
+  }
+  const refs = [...new Set(upcoming.map((track) => track.ref))]
+    .filter((ref) => ref !== state.track?.ref && (STANDALONE || !ref.startsWith('nd:')));
+  const key = JSON.stringify([quality, refs]);
+  if (prefetching?.key === key) return;
+  stopPrefetch();
+  for (const ref of localPrefetched.keys()) {
+    if (!refs.includes(ref)) localPrefetched.delete(ref);
+  }
+  if (!refs.length) return;
+  const plan = { key };
+  prefetching = plan;
+  prefetchRequest = prefetchRequest.then(async () => {
+    for (const ref of refs) {
+      if (prefetching !== plan) return;
+      try {
+        if (!ref.startsWith('nd:') || quality) await api.listen(ref, undefined, true, quality);
+        if (prefetching === plan && ref.startsWith('nd:') && !localPrefetched.has(ref)) {
+          await prefetchLocal(ref, quality, plan);
+        }
+      } catch {
+        // A background failure is retried by the player if it reaches this track.
+      }
+    }
   });
+}
+
+function stopPrefetch() {
+  prefetching = null;
+  localPrefetchRequest?.abort();
+}
+
+/** Keep only complete, size-bounded library files so the next track can play them directly. */
+async function prefetchLocal(ref: string, quality: 'mobile-aac' | undefined, plan: { key: string }) {
+  const limit = quality ? SAVING_PREFETCH_MAX : LOCAL_PREFETCH_MAX;
+  const ctl = new AbortController();
+  localPrefetchRequest = ctl;
+  try {
+    const response = await fetch(listenStreamUrl(ref, quality), {
+      credentials: 'same-origin', signal: ctl.signal,
+      headers: { Range: `bytes=0-${limit - 1}`, 'X-HomeMusic-Prefetch': '1' },
+    });
+    const range = /^bytes 0-(\d+)\/(\d+)$/.exec(response.headers.get('Content-Range') ?? '');
+    const size = Number(response.headers.get('Content-Length'));
+    const complete = response.status === 200 || (response.status === 206 && range && Number(range[1]) + 1 === Number(range[2]));
+    if (!complete || size <= 0 || size > limit || response.headers.get('X-HomeMusic-Variant') === 'original-pending') {
+      await response.body?.cancel();
+      return;
+    }
+    const file = await response.blob();
+    if (prefetching === plan && file.size === size) localPrefetched.set(ref, file);
+  } finally {
+    if (localPrefetchRequest === ctl) localPrefetchRequest = null;
+  }
 }
 
 // --- tracks on screen -------------------------------------------------------------------------------------
@@ -841,14 +928,16 @@ export function stopListening() {
   reportEnd();
   resolving?.abort();
   resolving = null;
-  prefetching?.ctl.abort();
-  prefetching = null;
+  stopPrefetch();
+  localPrefetched.clear();
   pendingSeek = 0;
   if (audio) {
     audio.pause();
     audio.removeAttribute('src');
     audio.load();
   }
+  if (playingObjectUrl) URL.revokeObjectURL(playingObjectUrl);
+  playingObjectUrl = null;
   unshuffled = null;
   smartHooks?.end();
   set({ track: null, queue: [], index: 0, info: null, error: null, phase: 'paused', position: 0, duration: 0, smart: false });
