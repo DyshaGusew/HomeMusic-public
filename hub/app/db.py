@@ -16,12 +16,19 @@ _sessionmaker: async_sessionmaker[AsyncSession] | None = None
 
 
 def _set_pragmas(dbapi_conn, _record) -> None:
+    # sqlite3 ignores some PRAGMAs unless autocommit is on (SQLAlchemy SQLite docs).
+    ac = getattr(dbapi_conn, "autocommit", None)
+    if ac is not None:
+        dbapi_conn.autocommit = True
     cur = dbapi_conn.cursor()
     cur.execute("PRAGMA journal_mode=WAL")
     cur.execute("PRAGMA synchronous=NORMAL")
     cur.execute("PRAGMA foreign_keys=ON")
-    cur.execute("PRAGMA busy_timeout=10000")
+    # Wait for writers (jobs / cancel) instead of failing after a few seconds of contention.
+    cur.execute("PRAGMA busy_timeout=30000")
     cur.close()
+    if ac is not None:
+        dbapi_conn.autocommit = ac
 
 
 def init_engine(db_path: Path | None = None) -> AsyncEngine:
