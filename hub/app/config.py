@@ -121,8 +121,9 @@ class MixesCfg(BaseModel):
     taste_shadow: bool = False
     # generator weights in the score (`app.mixes.build`)
     weights: dict[str, float] = {
-        "favorites": 1.0, "stash": 0.8, "ytm_radio": 1.0, "lastfm_similar": 0.8, "deezer_radio": 0.7,
-        "yandex_similar": 0.8, "similar_artists": 0.6, "new_releases": 0.7, "yandex_wave": 1.0,
+        "liked": 1.0, "favorites": 1.0, "stash": 0.8, "ytm_radio": 1.0, "lastfm_similar": 0.8,
+        "deezer_radio": 0.7, "yandex_similar": 0.8, "similar_artists": 0.6, "new_releases": 0.7,
+        "yandex_wave": 1.0,
     }
 
 
