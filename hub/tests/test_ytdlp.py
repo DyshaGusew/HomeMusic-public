@@ -548,6 +548,38 @@ async def test_fetch_mp3_mode(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
     await p.aclose()
 
 
+def test_available_formats_note_summarizes_or_says_none() -> None:
+    assert ytdlp_mod.available_formats_note(None) == "available formats: none"
+    assert ytdlp_mod.available_formats_note({"formats": []}) == "available formats: none"
+    note = ytdlp_mod.available_formats_note({"formats": [
+        {"format_id": "140", "ext": "m4a", "acodec": "mp4a.40.2", "vcodec": "none", "abr": 129.5,
+         "format_note": "medium"},
+        {"format_id": "18", "ext": "mp4", "acodec": "mp4a.40.2", "vcodec": "avc1", "tbr": 96},
+        {"format_id": "skip-me"},  # no format_id is required; this one has one but nothing else useful
+    ]})
+    assert note == ("available formats: 140 m4a a=mp4a.40.2 129.5kbps medium; "
+                    "18 mp4 a=mp4a.40.2 v=avc1 96kbps; skip-me ?")
+
+
+async def test_fetch_lists_available_formats_when_selector_fails(monkeypatch: pytest.MonkeyPatch,
+                                                                  tmp_path: Path) -> None:
+    monkeypatch.setattr(ytdlp_mod.yt_dlp, "YoutubeDL", FakeYDL)
+    monkeypatch.setattr(FakeYDL, "formats", [
+        {"format_id": "140", "ext": "m4a", "acodec": "mp4a.40.2", "vcodec": "none", "abr": 129, "url": GV},
+        {"format_id": "251", "ext": "webm", "acodec": "opus", "vcodec": "none", "abr": 160, "url": GV},
+    ])
+
+    def boom(self: FakeYDL, info: dict, download: bool = False) -> dict:
+        raise DownloadError("Requested format is not available. Use --list-formats for a list of available formats")
+
+    monkeypatch.setattr(FakeYDL, "process_ie_result", boom)
+    c = entry_to_candidate(FLAT_TOPIC)
+    assert c is not None
+    with pytest.raises(ProviderError, match=r"available formats: 140 m4a .*251 webm") as err:
+        await YtdlpProvider(YtdlpCfg()).fetch(c, tmp_path)
+    assert "Requested format is not available" in str(err.value)
+
+
 GV = "https://rr7---sn-isp1.googlevideo.com/videoplayback?expire=1&mn=sn-isp1%2Csn-far2&mm=31%2C29&fvip=1&sig=x"
 
 

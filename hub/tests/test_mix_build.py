@@ -28,8 +28,10 @@ def tr(n: int | str, artist: str = "", title: str = "", *, duration: int | None 
                         rank=rank, artist_ref=artist_ref)
 
 
-def cand(n: int, artist: str = "", *, familiar: bool = False, score: float = 1.0) -> b.Cand:
-    return b.Cand(track=tr(n, artist), gens={"ytm_radio": 0}, familiar=familiar, score=score)
+def cand(n: int, artist: str = "", *, familiar: bool = False, liked: bool = False, score: float = 1.0,
+         liked_last_heard: datetime | None = None) -> b.Cand:
+    return b.Cand(track=tr(n, artist), gens={"ytm_radio": 0}, familiar=familiar, liked=liked, score=score,
+                  liked_last_heard=liked_last_heard)
 
 
 def profile(*tracks: TasteTrack, listens: dict[str, int] | None = None) -> Profile:
@@ -143,6 +145,38 @@ def test_a_short_pool_is_made_up_by_the_other() -> None:
     assert len(active) == 50 and sum(c.familiar for c in active) == 10
 
 
+@pytest.mark.parametrize(("mode", "liked"), [("normal", 10), ("favorites", 10)])
+def test_liked_share_outside_discover(mode: str, liked: int) -> None:
+    pool = [cand(i, f"L{i}", familiar=True, liked=True, score=20 - i / 100) for i in range(30)]
+    pool += [cand(100 + i, f"F{i}", familiar=True, score=10 - i / 100) for i in range(40)]
+    pool += [cand(200 + i, f"N{i}", score=9 - i / 100) for i in range(80)]
+
+    active, _ = b.select_songs(pool, mode, 50, 20, 2)
+
+    assert len(active) == 50 and sum(c.liked for c in active) == liked
+
+
+def test_discover_has_no_liked_quota() -> None:
+    # High-score non-liked familiar fill the tiny familiar share; liked stay unused.
+    pool = [cand(i, f"F{i}", familiar=True, score=20 - i / 100) for i in range(20)]
+    pool += [cand(100 + i, f"L{i}", familiar=True, liked=True, score=1) for i in range(30)]
+    pool += [cand(200 + i, f"N{i}", score=9 - i / 100) for i in range(80)]
+
+    active, _ = b.select_songs(pool, "discover", 50, 20, 2)
+
+    assert sum(c.liked for c in active) == 0
+
+
+def test_liked_quota_soft_fills_when_short() -> None:
+    pool = [cand(i, f"L{i}", familiar=True, liked=True, score=10) for i in range(3)]
+    pool += [cand(100 + i, f"F{i}", familiar=True, score=9) for i in range(40)]
+    pool += [cand(200 + i, f"N{i}", score=8) for i in range(80)]
+
+    active, _ = b.select_songs(pool, "normal", 50, 20, 2)
+
+    assert len(active) == 50 and sum(c.liked for c in active) == 3
+
+
 def test_order_familiar_first_shares_spread_no_artist_twice_in_a_row() -> None:
     songs = [cand(i, f"F{i // 2}", familiar=True, score=50 - i) for i in range(20)]
     songs += [cand(100 + i, f"N{i // 2}", score=40 - i) for i in range(30)]
@@ -171,6 +205,36 @@ def test_stash_and_favorites() -> None:
     # not the one heard 3 days ago, nor the one only downloaded (a download weighs nothing, M4)
     assert [t.ref for t in b.favorites(p)] == ["dz:2", "dz:5", "dz:3"]
     assert sorted(t.ref for t in b.stash(p)) == ["dz:3", "dz:4", "dz:5"]
+    assert [t.ref for t in b.liked(p)] == ["dz:5", "dz:3"]
+
+
+def test_keep_marks_liked() -> None:
+    p = profile(known(1, liked=True, played_days_ago=10), known(2, played_days_ago=10))
+    cfg = b.get_settings().cfg.mixes
+    heart, plain = b.Cand(track=tr(1)), b.Cand(track=tr(2))
+
+    assert b.keep(heart, p, cfg) and heart.liked
+    assert b.keep(plain, p, cfg) and not plain.liked
+
+
+def test_recent_liked_is_kept_plain_recent_is_not() -> None:
+    p = profile(known(1, liked=True, played_days_ago=1), known(2, played_days_ago=1))
+    cfg = b.get_settings().cfg.mixes
+    heart, plain = b.Cand(track=tr(1)), b.Cand(track=tr(2))
+
+    assert b.keep(heart, p, cfg) and heart.liked and heart.liked_last_heard == NOW - timedelta(days=1)
+    assert not b.keep(plain, p, cfg)
+
+
+def test_liked_quota_prefers_least_recently_heard() -> None:
+    fresh = cand(1, "A", familiar=True, liked=True, score=100, liked_last_heard=NOW - timedelta(days=1))
+    stale = cand(2, "B", familiar=True, liked=True, score=1, liked_last_heard=NOW - timedelta(days=90))
+    pool = [fresh, stale] + [cand(100 + i, f"N{i}", score=5) for i in range(80)]
+
+    active, _ = b.select_songs(pool, "normal", 5, 0, 2)
+
+    liked = [c for c in active if c.liked]
+    assert liked and liked[0].track.ref == "dz:2"  # older ♥ before the high-score fresh one
 
 
 # --- the whole build ----------------------------------------------------------------------------------------------

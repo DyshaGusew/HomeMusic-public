@@ -79,7 +79,8 @@ TITLES = {"seed": "С чего началась волна", SESSION_RADIO: "П�
           ARTIST_SONGS: "Песни исполнителя", CHART: "Из чарта"}
 IDLE = timedelta(hours=24)  # a session not asked for this long is over
 KEEP = timedelta(days=7)  # ... and this long: its state is cleared to a summary (`CLEARED_KEYS`), the row stays
-CLEARED_KEYS = ("version", "taste_model", "gens", "started", "started_familiar", "skips", "seeds_used", "downloads")
+CLEARED_KEYS = ("version", "taste_model", "gens", "started", "started_familiar", "started_liked", "skips",
+                "seeds_used", "downloads")
 EMBED_NEW = 60  # new candidates without a vector whose previews go to the embedder per refill
 VECTORS_TOP = 80  # best candidates whose vectors are asked for the session's sound centers
 ASK_AGAIN_S = 60  # a vector the embedder did not have is asked again after this
@@ -96,14 +97,17 @@ class WaveError(Exception):
 
 
 def cand_json(c: build.Cand) -> dict[str, Any]:
-    return {"track": c.track.model_dump(mode="json"), "gens": c.gens, "familiar": c.familiar,
+    return {"track": c.track.model_dump(mode="json"), "gens": c.gens, "familiar": c.familiar, "liked": c.liked,
+            "liked_last_heard": c.liked_last_heard.isoformat() if c.liked_last_heard else None,
             "nd_song_id": c.nd_song_id, "library_track_id": c.library_track_id, "sim": c.sim}
 
 
 def cand_of(d: dict[str, Any]) -> build.Cand:
+    raw = d.get("liked_last_heard")
+    heard = datetime.fromisoformat(raw) if raw else None
     return build.Cand(track=CatalogTrack.model_validate(d["track"]), gens=dict(d.get("gens") or {}),
-                      familiar=bool(d.get("familiar")), nd_song_id=d.get("nd_song_id"),
-                      library_track_id=d.get("library_track_id"), sim=d.get("sim"))
+                      familiar=bool(d.get("familiar")), liked=bool(d.get("liked")), liked_last_heard=heard,
+                      nd_song_id=d.get("nd_song_id"), library_track_id=d.get("library_track_id"), sim=d.get("sim"))
 
 
 def fp_of(c: build.Cand) -> str:
@@ -143,6 +147,7 @@ class State:
     seeds_used: list[str] = field(default_factory=list)  # taste keys the refill took radios of
     started: int = 0
     started_familiar: int = 0
+    started_liked: int = 0
     downloads: list[str] = field(default_factory=list)  # refs downloaded for the session
     gens: dict[str, Any] = field(default_factory=dict)  # generator -> {tracks, seconds, error?, off?}
     seed_artist: str | None = None  # artist key of a wave by an artist: it plays more often (`SEED_ARTIST_GAP`)
@@ -154,7 +159,8 @@ class State:
                 "pool": [cand_json(c) for c in self.pool.values()], "out": [cand_json(c) for c in self.out.values()],
                 "played": [p.__dict__ for p in self.played], "heard": sorted(self.heard), "skips": self.skips,
                 "pos": self.pos, "neg": self.neg, "radios": self.radios, "seeds_used": self.seeds_used,
-                "started": self.started, "started_familiar": self.started_familiar, "downloads": self.downloads,
+                "started": self.started, "started_familiar": self.started_familiar,
+                "started_liked": self.started_liked, "downloads": self.downloads,
                 "gens": self.gens, "seed_artist": self.seed_artist, "chart": self.chart}
 
     @classmethod
@@ -166,6 +172,7 @@ class State:
                  pos=list(d.get("pos") or []), neg=list(d.get("neg") or []),
                  radios=list(d.get("radios") or []), seeds_used=list(d.get("seeds_used") or []),
                  started=int(d.get("started") or 0), started_familiar=int(d.get("started_familiar") or 0),
+                 started_liked=int(d.get("started_liked") or 0),
                  downloads=list(d.get("downloads") or []), gens=dict(d.get("gens") or {}),
                  heard=set(d.get("heard") or []), seed_artist=d.get("seed_artist"), chart=d.get("chart"))
         st.pool = {c.track.ref: c for c in map(cand_of, d.get("pool") or [])}
@@ -624,8 +631,9 @@ def value(c: build.Cand, st: State, vectors: dict[str, list[float]], pos: list[f
 def pick(st: State, p: Profile, mode: str, vectors: dict[str, list[float]], n: int = BATCH,
          queued: set[str] = frozenset(), first: build.Cand | None = None,
          values: dict[str, float] | None = None) -> list[build.Cand]:
-    """The next `n`: the best by `value` keeping the mode's familiar share, an artist at most once in `ARTIST_GAP`
-    tracks (counting the played ones; the artist of a wave by an artist — once in `SEED_ARTIST_GAP`); with nothing else left, the gap gives way (never the same artist twice in a
+    """The next `n`: the best by `value` keeping the mode's familiar share (and ~`LIKED_SHARE` ♥ outside discover),
+    an artist at most once in `ARTIST_GAP` tracks (counting the played ones; the artist of a wave by an artist —
+    once in `SEED_ARTIST_GAP`); with nothing else left, the gap gives way (never the same artist twice in a
     row). «Не нравится» set since the candidate came in drops it. `queued` — refs the client has ahead already.
     `values` gets the `value` of every candidate ranked, by ref (the analytics of `wave_items`)."""
     pos = _weighted_center(st.positive_weights, vectors) if st.taste_model == "v2" else _center(st.pos, vectors)
@@ -636,17 +644,32 @@ def pick(st: State, p: Profile, mode: str, vectors: dict[str, list[float]], n: i
         values.update((c.track.ref, vals[id(c)]) for c in pool)
     ranked = sorted(pool, key=lambda c: -vals[id(c)])
     share = build.MODES.get(mode, build.MODES["normal"])
+    liked_share = build.LIKED_SHARE if mode != "discover" else 0.0
     out: list[build.Cand] = [first] if first is not None else []
     recent = [x.artist for x in st.played]
     while len(out) < n and ranked:
         seq = recent + [c.artist for c in out]
         gap = set(seq[-(ARTIST_GAP - 1):])
         seed_gap = set(seq[-(SEED_ARTIST_GAP - 1):])
-        total, fam = st.started + len(out), st.started_familiar + sum(c.familiar for c in out)
+        total = st.started + len(out)
+        fam = st.started_familiar + sum(c.familiar for c in out)
+        liked_n = st.started_liked + sum(c.liked for c in out)
         want_fam = fam + 1 <= share * (total + 1) + 0.5
+        want_liked = bool(liked_share) and liked_n + 1 <= liked_share * (total + 1) + 0.5
         ok = [c for c in ranked if c.artist not in (seed_gap if c.artist == st.seed_artist else gap)]
-        best = (next((c for c in ok if c.familiar == want_fam), None) or (ok[0] if ok else None)
-                or next((c for c in ranked if not seq or c.artist != seq[-1]), None))
+        best = None
+        if want_liked:
+            liked_ok = [c for c in ok if c.liked and c.familiar == want_fam] or [c for c in ok if c.liked]
+            if liked_ok:
+                # Least recently heard first, then higher session value (same rank as the mix liked quota).
+                best = min(liked_ok, key=lambda c: (*build.liked_rank(c)[:2], -vals[id(c)]))
+        if best is None and liked_share:
+            # Keep ♥ near LIKED_SHARE: prefer non-liked once the quota is met.
+            best = next((c for c in ok if not c.liked and c.familiar == want_fam), None) or next(
+                (c for c in ok if not c.liked), None)
+        if best is None:
+            best = (next((c for c in ok if c.familiar == want_fam), None) or (ok[0] if ok else None)
+                    or next((c for c in ranked if not seq or c.artist != seq[-1]), None))
         if best is None:
             break
         ranked.remove(best)
@@ -727,6 +750,7 @@ def _start(st: State, c: build.Cand) -> Played:
     st.heard.add(fp_of(c))
     st.started += 1
     st.started_familiar += c.familiar
+    st.started_liked += c.liked
     return x
 
 

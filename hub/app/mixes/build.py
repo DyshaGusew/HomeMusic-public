@@ -11,6 +11,8 @@
 - Mode shares (familiar / new): normal 40/60, favorites 80/20, discover 10/90; ≤ 2 songs of an artist; order —
   a strong familiar song first, then the shares interleaved, the next song the closest by sound of a few best ones,
   never the same artist twice in a row.
+- Outside discover, about 1/5 of songs are current ♥ («Понравившиеся», generator `liked`); a short liked pool is
+  made up by the rest.
 """
 
 from __future__ import annotations
@@ -42,9 +44,11 @@ from app.services import svc
 log = logging.getLogger(__name__)
 
 MODES = {"normal": 0.4, "favorites": 0.8, "discover": 0.1}  # share of familiar songs
+LIKED_SHARE = 0.2  # share of current ♥ outside discover (mix + wave)
 MODE_TITLES = {"normal": "Обычный", "favorites": "Любимое", "discover": "Незнакомое"}
 GENERATOR_TITLES = {
-    "favorites": "Любимое", "stash": "Тайник", "ytm_radio": "Похожее: радио YouTube Music",
+    "liked": "Понравившиеся", "favorites": "Любимое", "stash": "Тайник",
+    "ytm_radio": "Похожее: радио YouTube Music",
     "lastfm_similar": "Похожее: Last.fm", "deezer_radio": "Похожее: радио Deezer",
     "yandex_similar": "Незнакомое: похожие Яндекса", "similar_artists": "Незнакомое: похожие исполнители",
     "new_releases": "Новинки", "yandex_wave": "Моя волна Яндекса",
@@ -67,6 +71,8 @@ class Cand:
     track: CatalogTrack
     gens: dict[str, int] = field(default_factory=dict)  # generator -> best position in its list
     familiar: bool = False
+    liked: bool = False  # currently starred («Понравившиеся»)
+    liked_last_heard: datetime | None = None  # last play of a ♥; None = never (liked quota prefers these)
     nd_song_id: str | None = None
     library_track_id: int | None = None
     sim: float | None = None
@@ -91,7 +97,8 @@ class Cand:
 
     def features(self) -> dict[str, Any]:
         return {"track": self.track.model_dump(mode="json"), "generators": self.gens, "sim": self.sim,
-                "rank": self.track.rank, "familiar": self.familiar, "score_parts": self.parts, "profile": self.known}
+                "rank": self.track.rank, "familiar": self.familiar, "liked": self.liked,
+                "score_parts": self.parts, "profile": self.known}
 
 
 @dataclass
@@ -136,6 +143,14 @@ def taste_track(t: TasteTrack) -> CatalogTrack | None:
 
 def _stable(key: str, salt: str) -> str:
     return hashlib.sha1(f"{salt}|{key}".encode()).hexdigest()
+
+
+def liked(p: Profile) -> list[CatalogTrack]:
+    """Current ♥ («Понравившиеся»); recent plays are dropped later by `keep_reason`."""
+    best = sorted((t for t in p.tracks.values() if t.liked and
+                   (isinstance(p, V2Profile) or t.score >= 0)),
+                  key=lambda t: -t.score)
+    return [x for t in best if (x := taste_track(t)) is not None]
 
 
 def favorites(p: Profile) -> list[CatalogTrack]:
@@ -307,6 +322,7 @@ def generators(p: Profile, seeds: list[TasteTrack]) -> dict[str, Gen]:
         return x
 
     return {
+        "liked": lambda: const(liked(p)),
         "favorites": lambda: const(favorites(p)),
         "stash": lambda: const(stash(p)),
         "ytm_radio": lambda: _by_seeds(seeds, lambda t: sources.ytm_radio(t.artist, t.title), "ytm"),
@@ -386,7 +402,8 @@ async def link_library(cands: dict[str, Cand]) -> None:
 
 
 def keep_reason(c: Cand, p: Profile, cfg) -> str | None:
-    """Return the first rejection reason, or None when kept; sets `familiar`."""
+    """Return the first rejection reason, or None when kept; sets `familiar` and `liked`.
+    Current ♥ skip the recent filter so the liked quota can use them; rotation uses `liked_last_heard`."""
     t = c.track
     ref = t.ref if t.source == "dz" else None
     if p.disliked(ref=ref, nd_song_id=c.nd_song_id, artist=t.artist, artist_ref=t.artist_ref):
@@ -396,15 +413,20 @@ def keep_reason(c: Cand, p: Profile, cfg) -> str | None:
     if t.duration_s and not cfg.min_duration_s <= t.duration_s <= cfg.max_duration_s:
         return "duration"
     known = p.find(ref=ref, nd_song_id=c.nd_song_id, fp=fingerprint(t.artist, t.title))
+    c.liked = bool(known and known.liked)
+    if c.liked and known is not None:
+        c.liked_last_heard = known.last_heard or known.last_played
     if isinstance(p, V2Profile):
         c.familiar = bool(known and known.familiar) or p.artist_listens.get(c.artist, 0) > UNFAMILIAR_MAX_LISTENS
-        if known and known.familiar and known.last_heard and known.last_heard >= p.now - timedelta(days=RECENT_DAYS):
+        if (known and known.familiar and not known.liked and known.last_heard
+                and known.last_heard >= p.now - timedelta(days=RECENT_DAYS)):
             return "recent"
         return None
     if known is not None:
         if known.score < 0:
             return "negative_score"
-        if known.last_played and known.last_played >= p.now - timedelta(days=RECENT_DAYS):
+        if (not known.liked and known.last_played
+                and known.last_played >= p.now - timedelta(days=RECENT_DAYS)):
             return "recent"
         c.familiar = True
         return None
@@ -413,8 +435,14 @@ def keep_reason(c: Cand, p: Profile, cfg) -> str | None:
 
 
 def keep(c: Cand, p: Profile, cfg) -> bool:
-    """Filters (MIXES.md 6.1.2); sets `familiar`."""
+    """Filters (MIXES.md 6.1.2); sets `familiar` and `liked`."""
     return keep_reason(c, p, cfg) is None
+
+
+def liked_rank(c: Cand) -> tuple:
+    """Least recently heard first (never heard wins), then higher score."""
+    heard = c.liked_last_heard
+    return (heard is not None, heard or datetime.min, -c.score)
 
 
 def popularity(rank: int | None) -> float:
@@ -582,19 +610,56 @@ def _take(pool: list[Cand], n: int, per_artist: dict[str, int], cap: int) -> lis
     return out
 
 
-def select_songs(cands: list[Cand], mode: str, size: int, reserve: int, cap: int) -> tuple[list[Cand], list[Cand]]:
-    """The mix's songs by the mode's shares (a pool that runs short is made up by the other) and the reserve."""
-    fam = sorted((c for c in cands if c.familiar), key=lambda c: -c.score)
-    new = sorted((c for c in cands if not c.familiar), key=lambda c: -c.score)
-    n_fam = round(size * MODES.get(mode, MODES["normal"]))
-    per: dict[str, int] = {}
+def _take_ordered(pool: list[Cand], n: int, per_artist: dict[str, int], cap: int) -> list[Cand]:
+    """Take up to `n` in pool order (e.g. liked by least-recently-heard), never more than `cap` of an artist."""
+    out: list[Cand] = []
+    i = 0
+    while len(out) < n and i < len(pool):
+        c = pool[i]
+        if per_artist.get(c.artist, 0) >= cap:
+            i += 1
+            continue
+        pool.pop(i)
+        per_artist[c.artist] = per_artist.get(c.artist, 0) + 1
+        out.append(c)
+    return out
+
+
+def _fill_shares(fam: list[Cand], new: list[Cand], n: int, n_fam: int, per: dict[str, int],
+                 cap: int) -> list[Cand]:
+    """Take `n` songs aiming for `n_fam` familiar; a short pool is made up by the other."""
     a_fam = _take(fam, n_fam, per, cap)
-    a_new = _take(new, size - len(a_fam), per, cap)
-    a_fam += _take(fam, size - len(a_fam) - len(a_new), per, cap)
-    r_fam = _take(fam, round(reserve * MODES.get(mode, MODES["normal"])), per, cap)
-    r_new = _take(new, reserve - len(r_fam), per, cap)
-    r_fam += _take(fam, reserve - len(r_fam) - len(r_new), per, cap)
-    return a_fam + a_new, sorted(r_fam + r_new, key=lambda c: -c.score)
+    a_new = _take(new, n - len(a_fam), per, cap)
+    a_fam += _take(fam, n - len(a_fam) - len(a_new), per, cap)
+    return a_fam + a_new
+
+
+def select_songs(cands: list[Cand], mode: str, size: int, reserve: int, cap: int) -> tuple[list[Cand], list[Cand]]:
+    """The mix's songs by the mode's shares (a pool that runs short is made up by the other) and the reserve.
+    Outside discover, about `LIKED_SHARE` of songs are current ♥ (least recently heard first); leftover ♥ do not
+    also fill familiar/new."""
+    liked_quota = mode != "discover"
+    liked_pool = sorted((c for c in cands if c.liked), key=liked_rank)
+    # With a liked quota, leftover ♥ stay out of familiar/new so the share stays near LIKED_SHARE.
+    fam = sorted((c for c in cands if c.familiar and not (liked_quota and c.liked)), key=lambda c: -c.score)
+    new = sorted((c for c in cands if not c.familiar and not (liked_quota and c.liked)), key=lambda c: -c.score)
+    share = MODES.get(mode, MODES["normal"])
+    n_liked = round(size * LIKED_SHARE) if liked_quota else 0
+    per: dict[str, int] = {}
+    a_liked = _take_ordered(liked_pool, n_liked, per, cap)
+    need = size - len(a_liked)
+    n_fam = max(0, round(size * share) - sum(1 for c in a_liked if c.familiar))
+    active = a_liked + _fill_shares(fam, new, need, n_fam, per, cap)
+    if len(active) < size:  # soft-fill from leftover ♥ when other pools run short
+        active += _take_ordered(liked_pool, size - len(active), per, cap)
+    r_liked_n = round(reserve * LIKED_SHARE) if liked_quota else 0
+    r_liked = _take_ordered(liked_pool, r_liked_n, per, cap)
+    r_need = reserve - len(r_liked)
+    r_fam_n = max(0, round(reserve * share) - sum(1 for c in r_liked if c.familiar))
+    reserve_songs = r_liked + _fill_shares(fam, new, r_need, r_fam_n, per, cap)
+    if len(reserve_songs) < reserve:
+        reserve_songs += _take_ordered(liked_pool, reserve - len(reserve_songs), per, cap)
+    return active, sorted(reserve_songs, key=lambda c: -c.score)
 
 
 def _cos(a: list[float] | None, b: list[float] | None) -> float:
@@ -603,18 +668,27 @@ def _cos(a: list[float] | None, b: list[float] | None) -> float:
     return sum(x * y for x, y in zip(a, b, strict=False))
 
 
-def order(songs: list[Cand], vectors: dict[str, list[float]]) -> list[Cand]:
+def order(songs: list[Cand], vectors: dict[str, list[float]], mode: str = "normal") -> list[Cand]:
     """A strong familiar song first; the shares interleaved evenly; of the next few best of a pool the one closest
-    by sound to the previous song; the same artist never twice in a row (when there is a choice)."""
+    by sound to the previous song; the same artist never twice in a row (when there is a choice). Outside discover,
+    ♥ are spread at about `LIKED_SHARE`."""
     fam = sorted((c for c in songs if c.familiar), key=lambda c: -c.score)
     new = sorted((c for c in songs if not c.familiar), key=lambda c: -c.score)
     out: list[Cand] = []
     share = len(fam) / len(songs) if songs else 0
+    liked_share = LIKED_SHARE if mode != "discover" else 0.0
     placed = 0  # familiar songs placed so far
+    placed_liked = 0
     while fam or new:
         # familiar when it keeps the familiar share so far at or under the mix's (the first song is familiar)
         want_fam = not out or placed + 1 <= share * (len(out) + 1) + 0.5
+        want_liked = bool(liked_share) and placed_liked + 1 <= liked_share * (len(out) + 1) + 0.5
         pool = fam if (want_fam and fam) or not new else new
+        if want_liked:
+            liked_here = [c for c in pool if c.liked]
+            liked_any = liked_here or [c for c in fam + new if c.liked]
+            if liked_any:
+                pool = liked_here or liked_any
         prev = out[-1] if out else None
         window = pool[:ORDER_LOOKAHEAD]
         fresh = [c for c in window if prev is None or c.artist != prev.artist] or window
@@ -622,9 +696,13 @@ def order(songs: list[Cand], vectors: dict[str, list[float]]) -> list[Cand]:
             pick = max(fresh, key=lambda c: _cos(vectors.get(c.key), vectors.get(prev.key)) + 0.01 * -fresh.index(c))
         else:
             pick = fresh[0]
-        pool.remove(pick)
+        if pick in fam:
+            fam.remove(pick)
+        if pick in new:
+            new.remove(pick)
         out.append(pick)
         placed += pick.familiar
+        placed_liked += pick.liked
     return out
 
 
@@ -747,7 +825,7 @@ async def build(p: Profile, mode: str, gens: dict[str, Gen] | None = None,
     for c in kept:
         c.score = score(c, cfg.weights, p)
     active, reserve = select_songs(kept, mode, cfg.size, cfg.reserve, cfg.max_per_artist)
-    active = order(active, vectors)
+    active = order(active, vectors, mode)
     for c in active + reserve:
         c.parts, c.known = score_parts(c, cfg.weights, p), known_of(c, p)
     used: dict[str, int] = {}
@@ -758,9 +836,11 @@ async def build(p: Profile, mode: str, gens: dict[str, Gen] | None = None,
                            for r in results}
     stats["candidates"], stats["kept"] = len(cands), len(kept)
     stats["familiar"] = sum(c.familiar for c in active)
+    stats["liked"] = sum(c.liked for c in active)
     title, description = await name_mix(p.user_id, active, local_now(p.now), stats)
     stats["build_seconds"] = round(time.monotonic() - t0, 1)
     return Built(active=active, reserve=reserve, title=title, description=description, stats=stats)
 
 
-__all__ = ["GENERATOR_TITLES", "MODES", "MODE_TITLES", "Built", "Cand", "GenResult", "build", "local_now"]
+__all__ = ["GENERATOR_TITLES", "LIKED_SHARE", "MODES", "MODE_TITLES", "Built", "Cand", "GenResult", "build",
+           "local_now"]

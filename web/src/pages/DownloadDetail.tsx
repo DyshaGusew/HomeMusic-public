@@ -93,9 +93,27 @@ export function DownloadDetailPage({ id }: { id: number }) {
               </Button>
             ) : (
               item.status !== 'done' && (
-                <Button small icon="refresh" busy={busy === 'retry'} onClick={() => run('retry', () => api.retry(item.id))}>
-                  Повторить поиск
-                </Button>
+                <>
+                  {(item.status === 'failed' || item.status === 'needs_review') && (
+                    <Button small variant="danger" icon="x" busy={busy === 'cancel'} onClick={() => run('cancel', () => api.cancel(item.id))}>
+                      Отменить
+                    </Button>
+                  )}
+                  {item.chosen && item.error?.includes('Длительность') && (
+                    <Button
+                      small
+                      variant="primary"
+                      icon="download"
+                      busy={busy === 'accept'}
+                      onClick={() => run('accept', () => api.retry(item.id, { accept_anyway: true }))}
+                    >
+                      Всё равно скачать
+                    </Button>
+                  )}
+                  <Button small icon="refresh" busy={busy === 'retry'} onClick={() => run('retry', () => api.retry(item.id))}>
+                    Повторить поиск
+                  </Button>
+                </>
               )
             )}
             {item.status === 'done' && item.nd_song_id && canPlay() && (

@@ -32,8 +32,9 @@ def tr(n: int, artist: str | None = None) -> CatalogTrack:
                         artist_ref=f"dz:a-{a}", duration_s=200)
 
 
-def cand(n: int, artist: str | None = None, *, score: float = 1.0, familiar: bool = False) -> build.Cand:
-    return build.Cand(track=tr(n, artist), gens={"ytm_radio": 0}, familiar=familiar, score=score)
+def cand(n: int, artist: str | None = None, *, score: float = 1.0, familiar: bool = False,
+         liked: bool = False) -> build.Cand:
+    return build.Cand(track=tr(n, artist), gens={"ytm_radio": 0}, familiar=familiar, liked=liked, score=score)
 
 
 def state(*cands: build.Cand, played: list[str] = ()) -> wave.State:
@@ -80,6 +81,29 @@ def test_the_mode_keeps_the_familiar_share(mode: str, familiar: int) -> None:
     got = wave.pick(st, profile(), mode, {}, n=5)
 
     assert sum(c.familiar for c in got) == familiar
+
+
+@pytest.mark.parametrize("mode", ["normal", "favorites"])
+def test_liked_share_outside_discover(mode: str) -> None:
+    liked = [cand(i, f"♥ {i}", score=5, familiar=True, liked=True) for i in range(10)]
+    fam = [cand(100 + i, f"F {i}", score=5, familiar=True) for i in range(10)]
+    new = [cand(200 + i, f"N {i}", score=5) for i in range(20)]
+    st = state(*liked, *fam, *new)
+
+    got = wave.pick(st, profile(), mode, {}, n=5)
+
+    assert sum(c.liked for c in got) == 1
+
+
+def test_discover_has_no_liked_quota() -> None:
+    fam = [cand(i, f"F {i}", score=5, familiar=True) for i in range(10)]
+    liked = [cand(100 + i, f"♥ {i}", score=1, familiar=True, liked=True) for i in range(10)]
+    new = [cand(200 + i, f"N {i}", score=5) for i in range(20)]
+    st = state(*fam, *liked, *new)
+
+    got = wave.pick(st, profile(), "discover", {}, n=5)
+
+    assert sum(c.liked for c in got) == 0
 
 
 def test_the_artist_of_a_wave_by_an_artist_plays_once_in_three() -> None:

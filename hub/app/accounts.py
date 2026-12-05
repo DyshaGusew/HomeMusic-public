@@ -243,13 +243,28 @@ async def purge_email_codes() -> int:
 
 
 async def username_for_login(s: AsyncSession, login: str) -> str:
-    """Sign-in takes the name, or the email the account registered with."""
+    """Sign-in takes the name, Hub email / Google email, or the email stored on the Navidrome user."""
     login = login.strip()
-    if "@" in login:
-        name = (await s.execute(select(User.nd_username).where(User.email == normalize_email(login)))).scalar()
-        if name:
-            return name
-    return login
+    if "@" not in login:
+        return login
+    email = normalize_email(login)
+    name = (await s.execute(select(User.nd_username).where(
+        (User.email == email) | (func.lower(User.google_email) == email)))).scalar()
+    if name:
+        return name
+    try:
+        async with NavidromeAdmin() as nd:
+            users = await nd.list_users()
+    except Exception as e:
+        log.warning("navidrome user list for email login failed: %r", e)
+        return login
+    matches = [
+        (u.get("userName") or u.get("username") or "").strip()
+        for u in users
+        if normalize_email(str(u.get("email") or "")) == email
+    ]
+    matches = [m for m in matches if m]
+    return matches[0] if len(matches) == 1 else login
 
 
 async def _google_claims(id_token: str) -> dict[str, Any]:

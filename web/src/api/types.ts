@@ -460,6 +460,8 @@ export interface DownloadItemOut {
 export interface RetryIn {
   candidate_index?: number | null;
   url?: string | null;
+  /** Keep the chosen file and skip only the duration postcheck. */
+  accept_anyway?: boolean;
 }
 
 export interface ClearOut {

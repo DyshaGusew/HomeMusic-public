@@ -68,7 +68,8 @@ async def env(hub_env, monkeypatch):
         ep = request.url.path.rsplit("/", 1)[-1]
         if ep == "getUser":
             return httpx.Response(200, json={"subsonic-response": {
-                **ok, "user": {"username": name, "adminRole": u["isAdmin"]},
+                **ok, "user": {"username": name, "adminRole": u["isAdmin"],
+                               "email": u.get("email") or ""},
             }})
         if ep == "getStarred2":
             songs = [{"id": i} for i in nd["stars"].get(p["u"], [])]
@@ -90,6 +91,7 @@ async def env(hub_env, monkeypatch):
         if request.method == "GET":
             return httpx.Response(200, json=[
                 {"id": f"nd-{name}", "userName": name, "name": u["name"], "isAdmin": u["isAdmin"],
+                 "email": u.get("email") or "",
                  "lastAccessAt": "2026-10-19T22:39:46.062261113Z" if name == "boris" else None,
                  "createdAt": "2026-10-01T10:00:00.5Z"}
                 for name, u in nd["users"].items()])
@@ -551,6 +553,42 @@ async def test_link_google_to_a_password_account(env):
     assert (await admin.delete("/api/auth/google/link")).json()["google_email"] is None
     async with env["client"]() as c:
         assert (await c.post("/api/auth/google", json={"id_token": google_token(sub="g-admin")})).status_code == 409
+
+
+async def test_password_login_by_google_email(env):
+    """Accounts that only have google_email (no registration email) still sign in with that address."""
+    await env["admin"].post("/api/auth/google/link",
+                            json={"id_token": google_token(sub="g-admin", email="Boss@Gmail.com")})
+    async with env["client"]() as c:
+        r = await c.post("/api/auth/login", json={"username": "boss@gmail.com", "password": "adminpw"})
+        assert r.status_code == 200 and r.json()["username"] == "admin"
+        assert (await c.get("/api/auth/me")).json()["username"] == "admin"
+
+
+async def test_password_login_by_navidrome_email(env):
+    """Hub has no email; resolve the login from the email on the Navidrome user profile."""
+    env["nd"]["users"]["boris"]["email"] = "Boris@Mail.test"
+    async with env["client"]() as c:
+        r = await c.post("/api/auth/login", json={"username": "boris@mail.test", "password": "borispw"})
+        assert r.status_code == 200, r.text
+        assert r.json()["username"] == "boris"
+        assert r.json()["email"] == "boris@mail.test"
+        assert (await c.get("/api/auth/me")).json()["email"] == "boris@mail.test"
+
+
+async def test_login_syncs_navidrome_email_into_hub(env):
+    """After a username login, copy ND email into Hub when Hub email is empty."""
+    env["nd"]["users"]["admin"]["email"] = "Admin@Music.test"
+    async with env["client"]() as c:
+        r = await c.post("/api/auth/login", json={"username": "admin", "password": "adminpw"})
+        assert r.status_code == 200, r.text
+        assert r.json()["username"] == "admin"
+        assert r.json()["email"] == "admin@music.test"
+        # Later email login should hit Hub without needing the Navidrome user list.
+        env["nd"]["users"]["admin"]["email"] = "changed@music.test"
+        r = await c.post("/api/auth/login", json={"username": "admin@music.test", "password": "adminpw"})
+        assert r.status_code == 200 and r.json()["username"] == "admin"
+        assert r.json()["email"] == "admin@music.test"
 
 
 async def test_google_account_whose_password_changed(env):

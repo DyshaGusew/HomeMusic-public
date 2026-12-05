@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { Icon } from '../components/Icon';
+import { DislikeButton } from '../components/DislikeButton';
 import { LikeButton } from '../components/LikeButton';
 import { TrackMenuButton } from '../components/TrackMenu';
 import { Button, Cover, Empty, IconButton, Spinner, cx } from '../components/ui';
@@ -25,7 +26,7 @@ import { addRec, hideRec } from '../lib/smartShuffle';
 import { canWave, seedKey, startWave, trackSeed, useWave } from '../lib/wave';
 
 /** The full player of the PWA in a plain browser (`/player`, from a tap on the mini player): the big cover, seek,
- * shuffle / repeat, ♥, ⋯ and the queue — a tap plays a track, ↑ moves it up, × takes it out. Inside the app the
+ * shuffle / repeat, 👎 / ♥, ⋯ and the queue — a tap plays a track, ↑ moves it up, × takes it out. Inside the app the
  * player is the app's own. */
 export function PlayerPage() {
   const track = useListen((s) => s.track);
@@ -113,6 +114,7 @@ export function PlayerPage() {
             )}
           </div>
         </div>
+        <DislikeButton songId={info?.nd_song_id} refId={track.ref} artist={track.artist} title={track.title} size={26} />
         <LikeButton songId={info?.nd_song_id} refId={track.ref} title={track.title} data={{ ...track }} size={26} />
         {owned || dl ? (
           <span className="flex h-11 w-11 shrink-0 items-center justify-center text-accent" title={owned || dl === 'done' ? 'Есть в библиотеке' : 'В загрузках'}>

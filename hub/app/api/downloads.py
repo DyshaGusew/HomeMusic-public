@@ -266,16 +266,25 @@ async def retry(item_id: int, body: RetryIn, user: User = Depends(current_user),
     item = await _own_item(s, user, item_id)
     if item.status in ("searching", "downloading", "tagging", "importing"):
         raise HTTPException(409, "Загрузка ещё идёт")
+    qj = dict(item.query_json or {})
     if body.candidate_index is not None:
         cands = item.candidates_json or []
         if not 0 <= body.candidate_index < len(cands):
             raise HTTPException(400, "Нет такого варианта")
         item.chosen_candidate_json = cands[body.candidate_index]
+        qj.pop("accept_anyway", None)
     elif body.url:
         q = TrackQuery(**item.query_json["query"])
         item.chosen_candidate_json = (await candidate_from_url(body.url, q)).model_dump(mode="json")
+        qj.pop("accept_anyway", None)
+    elif body.accept_anyway:
+        if not item.chosen_candidate_json:
+            raise HTTPException(400, "Нет выбранного файла")
+        qj["accept_anyway"] = True
     else:
         item.chosen_candidate_json = None
+        qj.pop("accept_anyway", None)
+    item.query_json = qj
     item.status = "queued"
     item.error = None
     item.progress = 0

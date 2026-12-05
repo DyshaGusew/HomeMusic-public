@@ -11,12 +11,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import unicodedata
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 from typing import Any
 
 import httpx
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.schemas import DownloadItemOut
@@ -259,6 +260,7 @@ async def handle_download_item(job: Job) -> None:
         chosen = item.chosen_candidate_json
         force = item.force
         user_id = item.user_id
+    accept_anyway = bool(qj.get("accept_anyway"))
     q = TrackQuery(**qj["query"])
     meta: dict[str, Any] = dict(qj.get("meta") or {})
 
@@ -304,8 +306,9 @@ async def handle_download_item(job: Job) -> None:
                                      track_id=existing_id, warnings=["Уже есть в библиотеке"])
             if linked and item is not None:
                 async with session_scope() as s:
-                    await star_liked(s, [item])
+                    mirrors = await star_liked(s, [item])
                     await imports_done(s, [item])
+                await push_star_mirrors(mirrors)
             await after_import(user_id, linked)
             return
 
@@ -330,7 +333,8 @@ async def handle_download_item(job: Job) -> None:
     held: list[Candidate] = []
     try:
         if chosen:
-            ok, last_reason = await try_candidates(item_id, user_id, q, meta, [Candidate(**chosen)], stage, force)
+            ok, last_reason = await try_candidates(
+                item_id, user_id, q, meta, [Candidate(**chosen)], stage, force, accept_anyway=accept_anyway)
             if ok:
                 return
         else:
@@ -455,9 +459,10 @@ async def search_reuploads(q: TrackQuery, item_id: int, *, searched: list | None
 
 
 async def try_candidates(item_id: int, user_id: int, q: TrackQuery, meta: dict[str, Any], cands: list[Candidate],
-                         stage: Path, force: bool, *, warning: str | None = None) -> tuple[bool, str]:
+                         stage: Path, force: bool, *, warning: str | None = None,
+                         accept_anyway: bool = False) -> tuple[bool, str]:
     """Download candidates one by one until one passes the post-download check and is imported. `warning` goes
-    to the imported track's warnings."""
+    to the imported track's warnings. `accept_anyway` keeps a duration mismatch as a warning (user confirmed)."""
     pcfg = get_settings().cfg
     last_reason = ""
     for cand in cands:
@@ -486,10 +491,22 @@ async def try_candidates(item_id: int, user_id: int, q: TrackQuery, meta: dict[s
         check = await probe.postcheck(path, q.duration_s or cand.duration_s, pcfg.matching.duration_tolerance_s,
                                       pcfg.postcheck.silence_warn_s)
         if not check.ok:
-            last_reason = f"{cand.provider}: {check.reason}"
-            path.unlink(missing_ok=True)
-            continue
+            if accept_anyway and check.reason and check.reason.startswith("Длительность"):
+                check = check.model_copy(update={
+                    "ok": True,
+                    "warnings": [check.reason, *check.warnings],
+                    "reason": None,
+                })
+            else:
+                last_reason = f"{cand.provider}: {check.reason}"
+                path.unlink(missing_ok=True)
+                continue
         await import_downloaded(item_id, user_id, q, meta, cand, path, check, force, warning=warning)
+        if accept_anyway:
+            async with session_scope() as s:
+                item = await s.get(DownloadItem, item_id)
+                if item is not None and (item.query_json or {}).get("accept_anyway"):
+                    item.query_json = {k: v for k, v in (item.query_json or {}).items() if k != "accept_anyway"}
         return True, ""
     return False, last_reason
 
@@ -544,10 +561,10 @@ async def import_downloaded(item_id: int, user_id: int, q: TrackQuery, meta: dic
 
 
 async def after_import(user_id: int, linked: bool) -> None:
-    async with session_scope() as s:
-        if linked:
-            await process_playlist_adds(s)
-        else:
+    if linked:
+        await process_playlist_adds()
+    else:
+        async with session_scope() as s:
             await enqueue_scan(s)
     notify()
 
@@ -555,8 +572,7 @@ async def after_import(user_id: int, linked: bool) -> None:
 @on_final_failure("download_item")
 async def _download_failed(job: Job, exc: Exception) -> None:
     await update_item(int(job.payload_json["item_id"]), status="failed", error=f"{exc}"[:500])
-    async with session_scope() as s:
-        await process_playlist_adds(s)
+    await process_playlist_adds()
 
 
 # --- scan + link + playlists ---------------------------------------------------------------------
@@ -571,6 +587,7 @@ async def enqueue_scan(s: AsyncSession) -> None:
 
 
 _scan_lock = asyncio.Lock()
+_playlist_adds_lock = asyncio.Lock()
 
 
 @handler("nd_scan")
@@ -583,6 +600,7 @@ async def handle_scan(job: Job) -> None:
         finally:
             await nd.aclose()
     log.info("navidrome scan done, linked %s tracks", linked)
+    mirrors: list[StarMirror] = []
     async with session_scope() as s:
         # items whose track is now visible in Navidrome are done
         rows = (
@@ -601,13 +619,14 @@ async def handle_scan(job: Job) -> None:
         links = await item_links(s, done_items)
         for item in done_items:
             bus.publish(item.user_id, "download", item_out(item, links=links[item.id]).model_dump(mode="json"))
-        await star_liked(s, done_items)
+        mirrors = await star_liked(s, done_items)
         await imports_done(s, done_items)
         await mixes_done(s, done_items)
-        await process_playlist_adds(s)
         still = (
             await s.execute(select(func.count()).select_from(Track).where(Track.nd_song_id.is_(None)))
         ).scalar_one()
+    await push_star_mirrors(mirrors)
+    await process_playlist_adds()
     if not still:
         return
     # Navidrome may need another pass (file just landed while the scan was running) — a few, not forever: each pass is
@@ -631,37 +650,56 @@ def _same_path(nd_path: str | None, rel: str) -> bool:
 
 
 async def link_unlinked(nd) -> int:
-    """Find Navidrome song ids for tracks that don't have one yet (search3 by title, match by real path)."""
+    """Find Navidrome song ids for tracks that don't have one yet (search3 by title, match by real path).
+
+    HTTP runs outside a DB transaction so cancel/download writers are not blocked for minutes.
+    """
     async with session_scope() as s:
-        tracks = (await s.execute(select(Track).where(Track.nd_song_id.is_(None)).limit(500))).scalars().all()
-        n = 0
-        for t in tracks:
-            hit = None
-            # NFC: Navidrome finds nothing by a decomposed title («и» + U+0306 for «й»); its album and artist are
-            # asked next for a title it still can't find
-            for i, q in enumerate(dict.fromkeys(_nfc(x) for x in (t.title, t.album, t.artist) if x and x.strip())):
-                try:
-                    res = await nd.search3(q, song_count=100)
-                except Exception as e:
-                    log.warning("search3 failed for track %s: %r", t.id, e)
-                    continue
-                songs = res.get("song", [])
-                hit = next((x for x in songs if _same_path(x.get("path"), t.path)), None)
-                if hit is None and i == 0:
-                    hit = next(
-                        (
-                            x for x in songs
-                            if _nfc(x.get("title")) == _nfc(t.title) and _nfc(x.get("album")) == _nfc(t.album)
-                            and (t.duration_s is None or abs((x.get("duration") or 0) - t.duration_s) <= 2)
-                            and not any(o.nd_song_id == x["id"] for o in tracks)
-                        ),
-                        None,
-                    )
-                if hit:
-                    break
+        rows = list(
+            (await s.execute(select(Track).where(Track.nd_song_id.is_(None)).limit(500))).scalars()
+        )
+        snaps = [(t.id, t.title, t.album, t.artist, t.path, t.duration_s) for t in rows]
+
+    claimed: set[str] = set()
+    updates: list[tuple[int, str]] = []
+    for tid, title, album, artist, path, duration_s in snaps:
+        hit = None
+        # NFC: Navidrome finds nothing by a decomposed title («и» + U+0306 for «й»); its album and artist are
+        # asked next for a title it still can't find
+        for i, q in enumerate(dict.fromkeys(_nfc(x) for x in (title, album, artist) if x and x.strip())):
+            try:
+                res = await nd.search3(q, song_count=100)
+            except Exception as e:
+                log.warning("search3 failed for track %s: %r", tid, e)
+                continue
+            songs = res.get("song", [])
+            hit = next((x for x in songs if _same_path(x.get("path"), path)), None)
+            if hit is None and i == 0:
+                hit = next(
+                    (
+                        x for x in songs
+                        if _nfc(x.get("title")) == _nfc(title) and _nfc(x.get("album")) == _nfc(album)
+                        and (duration_s is None or abs((x.get("duration") or 0) - duration_s) <= 2)
+                        and x["id"] not in claimed
+                    ),
+                    None,
+                )
             if hit:
-                t.nd_song_id = hit["id"]
-                n += 1
+                break
+        if hit:
+            updates.append((tid, hit["id"]))
+            claimed.add(hit["id"])
+
+    if not updates:
+        return 0
+    async with session_scope() as s:
+        n = 0
+        for tid, nd_id in updates:
+            t = await s.get(Track, tid)
+            if t is None or t.nd_song_id:
+                continue
+            t.nd_song_id = nd_id
+            n += 1
         return n
 
 
@@ -683,14 +721,20 @@ async def mixes_done(s: AsyncSession, items: list[DownloadItem]) -> None:
         await downloads_changed(s, items)
 
 
-async def star_liked(s: AsyncSession, items: list[DownloadItem]) -> None:
-    """Items queued with ♥ (`DownloadIn.star`) are done: star their songs in Navidrome for the user who asked. A
-    picked file imported next to an older version of the song (`replaces`) takes the ♥ off that version."""
-    from app.auth import user_navidrome
+@dataclass(frozen=True)
+class StarMirror:
+    """Navidrome ♥ sync claimed in the DB transaction; pushed after that transaction commits."""
 
+    user_id: int
+    song_ids: tuple[str, ...]
+    unstar_ids: tuple[str, ...] = ()
+
+
+async def star_liked(s: AsyncSession, items: list[DownloadItem]) -> list[StarMirror]:
+    """Record ♥ ledger updates for finished downloads. Returns Navidrome mirrors to push after commit."""
     liked = [i for i in items if i.track_id]
     if not liked:
-        return
+        return []
     old = {i.id: i.query_json["replaces"] for i in liked if i.query_json.get("replaces")}
     songs = dict((await s.execute(select(Track.id, Track.nd_song_id).where(
         Track.id.in_({i.track_id for i in liked} | set(old.values()))))).all())
@@ -729,23 +773,37 @@ async def star_liked(s: AsyncSession, items: list[DownloadItem]) -> None:
             by_user.setdefault(i.user_id, []).append(nd_id)
             if (off := songs.get(old.get(i.id))) and off != nd_id:
                 off_by_user.setdefault(i.user_id, []).append(off)
-    for user_id, song_ids in by_user.items():
-        user = await s.get(User, user_id)
-        if user is None:
-            continue
-        nd = user_navidrome(user)
+    return [
+        StarMirror(user_id=uid, song_ids=tuple(songs_), unstar_ids=tuple(off_by_user.get(uid) or ()))
+        for uid, songs_ in by_user.items()
+    ]
+
+
+async def push_star_mirrors(mirrors: list[StarMirror]) -> None:
+    """Apply claimed ♥ mirrors to Navidrome after the ledger transaction has committed."""
+    if not mirrors:
+        return
+    from app.auth import user_navidrome
+    from app.favorites import snapshot
+
+    for m in mirrors:
+        async with session_scope() as s:
+            user = await s.get(User, m.user_id)
+            if user is None:
+                continue
+            nd = user_navidrome(user)
         try:
-            await nd.star(song_ids=song_ids)
-            from app.favorites import snapshot
-            for state in (await snapshot(s, user_id)).values():
-                if state.target_type == "track" and state.nd_id in song_ids:
-                    state.event.mirror_pending = False
-            bus.publish(user_id, "library", {"kind": "starred", "song_ids": song_ids})
-            if off := off_by_user.get(user_id):
-                await nd.unstar(song_ids=off)
-                bus.publish(user_id, "library", {"kind": "unstarred", "song_ids": off})
+            await nd.star(song_ids=list(m.song_ids))
+            async with session_scope() as s:
+                for state in (await snapshot(s, m.user_id)).values():
+                    if state.target_type == "track" and state.nd_id in m.song_ids:
+                        state.event.mirror_pending = False
+            bus.publish(m.user_id, "library", {"kind": "starred", "song_ids": list(m.song_ids)})
+            if m.unstar_ids:
+                await nd.unstar(song_ids=list(m.unstar_ids))
+                bus.publish(m.user_id, "library", {"kind": "unstarred", "song_ids": list(m.unstar_ids)})
         except Exception as e:
-            log.warning("star after download failed for user %s: %r", user_id, e)
+            log.warning("star after download failed for user %s: %r", m.user_id, e)
         finally:
             await nd.aclose()
 
@@ -763,80 +821,134 @@ def insert_playlist_songs(current: list[str], entries: list[tuple[str | None, st
     return songs
 
 
+@dataclass(frozen=True)
+class _PlaylistAddRow:
+    add_id: int
+    item_status: str
+    applied_song_id: str | None
+    nd_song_id: str | None
+
+
+@dataclass(frozen=True)
+class _PlaylistGroupPlan:
+    user_id: int
+    playlist_id: str
+    entries: tuple[_PlaylistAddRow, ...]
+
+
 async def playlist_adds_loop() -> None:
     """Recover pending additions on startup and retry Navidrome failures without another download or scan."""
     while True:
         try:
-            async with session_scope() as s:
-                await process_playlist_adds(s)
+            await process_playlist_adds()
         except Exception:
             log.exception("pending playlist additions failed")
         await asyncio.sleep(30)
 
 
-async def process_playlist_adds(s: AsyncSession) -> None:
-    """Wait for active downloads, pass manual review, and insert a reviewed song back into its requested place."""
+async def process_playlist_adds() -> None:
+    """Wait for active downloads, pass manual review, and insert a reviewed song back into its requested place.
+
+    Claim/outbox: read a plan, call Navidrome with no open DB transaction, then write results in short sessions.
+    """
+    async with _playlist_adds_lock:
+        plans = await _load_playlist_plans()
+        for plan in plans:
+            await _apply_playlist_plan(plan)
+
+
+async def _load_playlist_plans() -> list[_PlaylistGroupPlan]:
+    async with session_scope() as s:
+        rows = (
+            await s.execute(
+                select(PendingPlaylistAdd, DownloadItem, Track)
+                .join(DownloadItem, DownloadItem.id == PendingPlaylistAdd.download_item_id)
+                .outerjoin(Track, Track.id == DownloadItem.track_id)
+                .order_by(PendingPlaylistAdd.playlist_id, DownloadItem.batch_id,
+                          PendingPlaylistAdd.position, PendingPlaylistAdd.id)
+            )
+        ).all()
+        groups: dict[tuple[int, str], list[_PlaylistAddRow]] = {}
+        for add, item, track in rows:
+            groups.setdefault((add.user_id, add.playlist_id), []).append(
+                _PlaylistAddRow(
+                    add_id=add.id,
+                    item_status=item.status,
+                    applied_song_id=add.applied_song_id,
+                    nd_song_id=track.nd_song_id if track is not None else None,
+                )
+            )
+        return [
+            _PlaylistGroupPlan(user_id=uid, playlist_id=pid, entries=tuple(entries))
+            for (uid, pid), entries in groups.items()
+        ]
+
+
+async def _apply_playlist_plan(plan: _PlaylistGroupPlan) -> None:
     from app.auth import user_navidrome
 
-    # Serialize readers through the transaction commit, including concurrent scan/download completions.
-    # An asyncio lock released here would let the next caller see uncommitted additions and add them twice.
-    await s.execute(update(PendingPlaylistAdd).where(PendingPlaylistAdd.id == -1).values(position=0))
-    rows = (
-        await s.execute(
-            select(PendingPlaylistAdd, DownloadItem, Track)
-            .join(DownloadItem, DownloadItem.id == PendingPlaylistAdd.download_item_id)
-            .outerjoin(Track, Track.id == DownloadItem.track_id)
-            .order_by(PendingPlaylistAdd.playlist_id, DownloadItem.batch_id,
-                      PendingPlaylistAdd.position, PendingPlaylistAdd.id)
-        )
-    ).all()
-    groups: dict[tuple[int, str], list[tuple[PendingPlaylistAdd, DownloadItem, Track | None]]] = {}
-    for add, item, track in rows:
-        groups.setdefault((add.user_id, add.playlist_id), []).append((add, item, track))
-    for (user_id, playlist_id), entries in groups.items():
-        ready: list[tuple[PendingPlaylistAdd, str]] = []
-        for add, item, track in entries:
-            if add.applied_song_id:
-                ready.append((add, add.applied_song_id))
-                continue
-            if item.status in ("failed", "cancelled", "needs_review"):
-                continue
-            if track is not None and track.nd_song_id:
-                ready.append((add, track.nd_song_id))
-                continue
-            break  # active downloads still finish in order
-        new = [(add, song) for add, song in ready if not add.applied_song_id]
-        if new:
-            user = await s.get(User, user_id)
+    ready: list[tuple[int, str, str | None]] = []  # add_id, song, previous applied anchor
+    for row in plan.entries:
+        if row.applied_song_id:
+            ready.append((row.add_id, row.applied_song_id, row.applied_song_id))
+            continue
+        if row.item_status in ("failed", "cancelled", "needs_review"):
+            continue
+        if row.nd_song_id:
+            ready.append((row.add_id, row.nd_song_id, None))
+            continue
+        break  # active downloads still finish in order
+    new = [(add_id, song) for add_id, song, applied in ready if applied is None]
+    if new:
+        async with session_scope() as s:
+            user = await s.get(User, plan.user_id)
             if user is None:
-                continue
+                return
             nd = user_navidrome(user)
-            try:
-                if any(add.applied_song_id for add, _ in ready):
-                    current = [e["id"] for e in (await nd.get_playlist(playlist_id)).get("entry", [])]
-                    songs = insert_playlist_songs(current, [(a.applied_song_id, song) for a, song in ready])
-                    await nd.replace_playlist_songs(playlist_id, songs)
-                else:
-                    for k in range(0, len(new), 300):
-                        await nd.update_playlist(playlist_id, add=[song for _, song in new[k:k + 300]])
-                        # Flush each successful chunk so a later chunk's failure cannot duplicate it on retry.
-                        for add, song in new[k:k + 300]:
-                            add.applied_song_id = song
-                        await s.flush()
-            except Exception as e:
-                log.warning("playlist %s add failed: %r", playlist_id, e)
-                continue
-            finally:
-                await nd.aclose()
-            for add, song in new:
+        try:
+            if any(applied for _, _, applied in ready):
+                current = [e["id"] for e in (await nd.get_playlist(plan.playlist_id)).get("entry", [])]
+                songs = insert_playlist_songs(current, [(applied, song) for _, song, applied in ready])
+                await nd.replace_playlist_songs(plan.playlist_id, songs)
+                await _mark_playlist_applied(new)
+            else:
+                for k in range(0, len(new), 300):
+                    chunk = new[k:k + 300]
+                    await nd.update_playlist(plan.playlist_id, add=[song for _, song in chunk])
+                    # Persist each successful chunk so a later failure cannot duplicate it on retry.
+                    await _mark_playlist_applied(chunk)
+        except Exception as e:
+            log.warning("playlist %s add failed: %r", plan.playlist_id, e)
+            return
+        finally:
+            await nd.aclose()
+    await _cleanup_playlist_group(plan.user_id, plan.playlist_id)
+
+
+async def _mark_playlist_applied(chunk: list[tuple[int, str]]) -> None:
+    async with session_scope() as s:
+        for add_id, song in chunk:
+            add = await s.get(PendingPlaylistAdd, add_id)
+            if add is not None:
                 add.applied_song_id = song
+
+
+async def _cleanup_playlist_group(user_id: int, playlist_id: str) -> None:
+    async with session_scope() as s:
+        rows = (
+            await s.execute(
+                select(PendingPlaylistAdd, DownloadItem)
+                .join(DownloadItem, DownloadItem.id == PendingPlaylistAdd.download_item_id)
+                .where(PendingPlaylistAdd.user_id == user_id, PendingPlaylistAdd.playlist_id == playlist_id)
+                .order_by(DownloadItem.batch_id, PendingPlaylistAdd.position, PendingPlaylistAdd.id)
+            )
+        ).all()
         blocked = False
-        for add, item, _ in entries:
+        for add, item in rows:
             if item.status in ("failed", "cancelled") or (add.applied_song_id and not blocked):
                 await s.delete(add)
             elif not add.applied_song_id:
                 blocked = True
-    await s.flush()
 
 
 # --- batch expansion ------------------------------------------------------------------------------

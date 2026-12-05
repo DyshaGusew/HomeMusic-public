@@ -80,8 +80,7 @@ async def finish(s, item):
 
 
 async def sync():
-    async with db.session_scope() as s:
-        await process_playlist_adds(s)
+    await process_playlist_adds()
 
 
 async def pending():

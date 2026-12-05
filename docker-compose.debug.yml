@@ -1,0 +1,4 @@
+services:
+  hub:
+    volumes:
+      - /home/razz1k/projects/forks/HomeMusic/.cursor:/home/razz1k/projects/forks/HomeMusic/.cursor

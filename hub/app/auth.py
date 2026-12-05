@@ -6,7 +6,7 @@ from datetime import timedelta
 from time import monotonic
 
 from fastapi import Depends, HTTPException, Request, Response
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -72,6 +72,13 @@ async def login(s: AsyncSession, username: str, password: str) -> tuple[User, st
         set_={"nd_username": canonical_name or User.nd_username, "nd_password_enc": upsert.excluded.nd_password_enc,
               "is_admin": upsert.excluded.is_admin, "last_seen_at": upsert.excluded.last_seen_at},
     ).returning(User), execution_options={"populate_existing": True})).one()
+
+    # Keep Hub login-by-email in sync with the email stored on the Navidrome profile.
+    nd_email = (info.get("email") or "").strip().lower()
+    if nd_email and "@" in nd_email and not user.email:
+        taken = (await s.execute(select(User.id).where(User.email == nd_email, User.id != user.id))).first()
+        if taken is None:
+            user.email = nd_email
 
     token, token_hash = new_token()
     s.add(Session(id=token_hash, user_id=user.id, expires_at=utcnow() + timedelta(days=get_settings().session_days)))

@@ -862,3 +862,46 @@ async def test_a_track_navidrome_never_finds_stops_the_scans_after_a_few_passes(
         scans = (await s.execute(select(Job.status, func.count()).where(Job.kind == "nd_scan").group_by(Job.status))).all()
     assert dict(scans) == {"done": 1 + SCAN_PASSES}
     assert env["state"]["scans"] == 1 + SCAN_PASSES
+
+
+async def test_accept_anyway_imports_despite_duration_mismatch(env):
+    """User confirms the chosen file when only the duration postcheck rejected it."""
+    from app.providers.base import Candidate
+    from app.services import svc
+
+    c = env["client"]
+    # Catalog and search claim 20 s; the fake file is ~4 s → postcheck fails until accept_anyway.
+    svc.deezer = FakeDeezer(duration_s=20, preview=None, cover_url="https://img.test/cover.jpg")
+
+    def found_long(q):
+        return [
+            Candidate(provider="hitmoz", provider_id="1", artist=q.artist, title=q.title, duration_s=20,
+                      bitrate_kbps=320, page_url="https://hm.test/song/1", download_url="https://hm.test/get/1",
+                      upload_date=date(2019, 5, 1)),
+        ]
+
+    svc.providers = {"hitmoz": FakeProvider("hitmoz", found_long, src=env["src"], explicit={"1": True})}
+    await c.post("/api/downloads", json={"items": [{"artist": "Кино", "title": "Группа крови"}]})
+    await drain_jobs()
+    item = (await c.get("/api/downloads")).json()[0]
+    assert item["status"] == "needs_review", item
+    assert "Длительность" in (item["error"] or ""), item
+    detail = (await c.get(f"/api/downloads/{item['id']}")).json()
+    assert detail["chosen"]
+
+    r = await c.post(f"/api/downloads/items/{item['id']}/retry", json={"accept_anyway": True})
+    assert r.status_code == 200, r.text
+    await drain_jobs()
+    item = (await c.get(f"/api/downloads/{item['id']}")).json()
+    assert item["status"] == "done", item
+    assert any(isinstance(w, str) and w.startswith("Длительность") for w in (item["warnings"] or [])), item
+
+
+async def test_accept_anyway_requires_chosen_candidate(env):
+    c = env["client"]
+    await c.post("/api/downloads", json={"items": [{"artist": "Неизвестный", "title": "Демо"}]})
+    await drain_jobs()
+    item = (await c.get("/api/downloads")).json()[0]
+    assert item["status"] == "needs_review"
+    r = await c.post(f"/api/downloads/items/{item['id']}/retry", json={"accept_anyway": True})
+    assert r.status_code == 400

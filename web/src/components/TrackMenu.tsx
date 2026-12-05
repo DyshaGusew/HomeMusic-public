@@ -38,7 +38,8 @@ export interface MenuExtra {
  * browser; inside the app its player has them), «В плейлист», «К альбому» / «К исполнителю», «Волна по треку» /
  * «по исполнителю» (MIXES.md 7) where the wave can play, and «Не нравится» for the track and for its artist
  * (MIXES.md 3.2) — it keeps them out of mixes and «Моя волна»; set again, it is taken off. A track disliked while
- * the page's player plays it is skipped. */
+ * the page's player plays it is skipped. In the player (`inPlayer`) the track dislike is the button next to ♥;
+ * the menu keeps only «Не нравится исполнитель». */
 export function TrackMenuButton({ track, extra, className, inPlayer }: { track: MenuTrack; extra?: MenuExtra[]; className?: string; inPlayer?: boolean }) {
   const [open, setOpen] = useState(false);
   return (
@@ -183,13 +184,15 @@ function TrackMenu({ track, extra, inPlayer, onClose }: { track: MenuTrack; extr
             }}
           />
         )}
-        <MenuItem
-          icon="ban"
-          active={disliked}
-          label={disliked ? 'Убрать «Не нравится»' : 'Не нравится'}
-          hint={disliked ? 'Трек снова может попадать в миксы' : 'Трек не будет попадать в миксы и «Мою волну»'}
-          onClick={() => toggle(target, disliked)}
-        />
+        {!inPlayer && (
+          <MenuItem
+            icon="ban"
+            active={disliked}
+            label={disliked ? 'Убрать «Не нравится»' : 'Не нравится'}
+            hint={disliked ? 'Трек снова может попадать в миксы' : 'Трек не будет попадать в миксы и «Мою волну»'}
+            onClick={() => toggle(target, disliked)}
+          />
+        )}
         {artist && (
           <MenuItem
             icon="user"

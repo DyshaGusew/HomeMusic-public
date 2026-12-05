@@ -444,6 +444,8 @@ class DownloadItemOut(BaseModel):
 class RetryIn(BaseModel):
     candidate_index: int | None = None
     url: str | None = None  # hitmoz/hitmos.fm song page or a YouTube link
+    # Keep the chosen candidate and skip only the duration postcheck (user confirmed the file).
+    accept_anyway: bool = False
 
 
 # --- uploads -----------------------------------------------------------------------------
