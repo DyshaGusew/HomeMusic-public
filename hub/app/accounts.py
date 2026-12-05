@@ -243,10 +243,12 @@ async def purge_email_codes() -> int:
 
 
 async def username_for_login(s: AsyncSession, login: str) -> str:
-    """Sign-in takes the name, or the email the account registered with."""
+    """Sign-in takes the name, the email the account registered with, or a linked Google email."""
     login = login.strip()
     if "@" in login:
-        name = (await s.execute(select(User.nd_username).where(User.email == normalize_email(login)))).scalar()
+        email = normalize_email(login)
+        name = (await s.execute(select(User.nd_username).where(
+            (User.email == email) | (func.lower(User.google_email) == email)))).scalar()
         if name:
             return name
     return login

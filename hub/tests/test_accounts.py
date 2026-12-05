@@ -553,6 +553,16 @@ async def test_link_google_to_a_password_account(env):
         assert (await c.post("/api/auth/google", json={"id_token": google_token(sub="g-admin")})).status_code == 409
 
 
+async def test_password_login_by_google_email(env):
+    """Accounts that only have google_email (no registration email) still sign in with that address."""
+    await env["admin"].post("/api/auth/google/link",
+                            json={"id_token": google_token(sub="g-admin", email="Boss@Gmail.com")})
+    async with env["client"]() as c:
+        r = await c.post("/api/auth/login", json={"username": "boss@gmail.com", "password": "adminpw"})
+        assert r.status_code == 200 and r.json()["username"] == "admin"
+        assert (await c.get("/api/auth/me")).json()["username"] == "admin"
+
+
 async def test_google_account_whose_password_changed(env):
     await env["admin"].post("/api/auth/google/link", json={"id_token": google_token(sub="g-admin")})
     env["nd"]["users"]["admin"]["password"] = "changed"
