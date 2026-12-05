@@ -260,6 +260,7 @@ async def handle_download_item(job: Job) -> None:
         chosen = item.chosen_candidate_json
         force = item.force
         user_id = item.user_id
+    accept_anyway = bool(qj.get("accept_anyway"))
     q = TrackQuery(**qj["query"])
     meta: dict[str, Any] = dict(qj.get("meta") or {})
 
@@ -332,7 +333,8 @@ async def handle_download_item(job: Job) -> None:
     held: list[Candidate] = []
     try:
         if chosen:
-            ok, last_reason = await try_candidates(item_id, user_id, q, meta, [Candidate(**chosen)], stage, force)
+            ok, last_reason = await try_candidates(
+                item_id, user_id, q, meta, [Candidate(**chosen)], stage, force, accept_anyway=accept_anyway)
             if ok:
                 return
         else:
@@ -457,9 +459,10 @@ async def search_reuploads(q: TrackQuery, item_id: int, *, searched: list | None
 
 
 async def try_candidates(item_id: int, user_id: int, q: TrackQuery, meta: dict[str, Any], cands: list[Candidate],
-                         stage: Path, force: bool, *, warning: str | None = None) -> tuple[bool, str]:
+                         stage: Path, force: bool, *, warning: str | None = None,
+                         accept_anyway: bool = False) -> tuple[bool, str]:
     """Download candidates one by one until one passes the post-download check and is imported. `warning` goes
-    to the imported track's warnings."""
+    to the imported track's warnings. `accept_anyway` keeps a duration mismatch as a warning (user confirmed)."""
     pcfg = get_settings().cfg
     last_reason = ""
     for cand in cands:
@@ -488,10 +491,22 @@ async def try_candidates(item_id: int, user_id: int, q: TrackQuery, meta: dict[s
         check = await probe.postcheck(path, q.duration_s or cand.duration_s, pcfg.matching.duration_tolerance_s,
                                       pcfg.postcheck.silence_warn_s)
         if not check.ok:
-            last_reason = f"{cand.provider}: {check.reason}"
-            path.unlink(missing_ok=True)
-            continue
+            if accept_anyway and check.reason and check.reason.startswith("Длительность"):
+                check = check.model_copy(update={
+                    "ok": True,
+                    "warnings": [check.reason, *check.warnings],
+                    "reason": None,
+                })
+            else:
+                last_reason = f"{cand.provider}: {check.reason}"
+                path.unlink(missing_ok=True)
+                continue
         await import_downloaded(item_id, user_id, q, meta, cand, path, check, force, warning=warning)
+        if accept_anyway:
+            async with session_scope() as s:
+                item = await s.get(DownloadItem, item_id)
+                if item is not None and (item.query_json or {}).get("accept_anyway"):
+                    item.query_json = {k: v for k, v in (item.query_json or {}).items() if k != "accept_anyway"}
         return True, ""
     return False, last_reason
 

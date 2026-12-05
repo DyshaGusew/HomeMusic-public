@@ -99,6 +99,17 @@ export function DownloadDetailPage({ id }: { id: number }) {
                       Отменить
                     </Button>
                   )}
+                  {item.chosen && item.error?.includes('Длительность') && (
+                    <Button
+                      small
+                      variant="primary"
+                      icon="download"
+                      busy={busy === 'accept'}
+                      onClick={() => run('accept', () => api.retry(item.id, { accept_anyway: true }))}
+                    >
+                      Всё равно скачать
+                    </Button>
+                  )}
                   <Button small icon="refresh" busy={busy === 'retry'} onClick={() => run('retry', () => api.retry(item.id))}>
                     Повторить поиск
                   </Button>
