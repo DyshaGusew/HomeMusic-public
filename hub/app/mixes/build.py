@@ -72,6 +72,7 @@ class Cand:
     gens: dict[str, int] = field(default_factory=dict)  # generator -> best position in its list
     familiar: bool = False
     liked: bool = False  # currently starred («Понравившиеся»)
+    liked_last_heard: datetime | None = None  # last play of a ♥; None = never (liked quota prefers these)
     nd_song_id: str | None = None
     library_track_id: int | None = None
     sim: float | None = None
@@ -401,7 +402,8 @@ async def link_library(cands: dict[str, Cand]) -> None:
 
 
 def keep_reason(c: Cand, p: Profile, cfg) -> str | None:
-    """Return the first rejection reason, or None when kept; sets `familiar` and `liked`."""
+    """Return the first rejection reason, or None when kept; sets `familiar` and `liked`.
+    Current ♥ skip the recent filter so the liked quota can use them; rotation uses `liked_last_heard`."""
     t = c.track
     ref = t.ref if t.source == "dz" else None
     if p.disliked(ref=ref, nd_song_id=c.nd_song_id, artist=t.artist, artist_ref=t.artist_ref):
@@ -412,15 +414,19 @@ def keep_reason(c: Cand, p: Profile, cfg) -> str | None:
         return "duration"
     known = p.find(ref=ref, nd_song_id=c.nd_song_id, fp=fingerprint(t.artist, t.title))
     c.liked = bool(known and known.liked)
+    if c.liked and known is not None:
+        c.liked_last_heard = known.last_heard or known.last_played
     if isinstance(p, V2Profile):
         c.familiar = bool(known and known.familiar) or p.artist_listens.get(c.artist, 0) > UNFAMILIAR_MAX_LISTENS
-        if known and known.familiar and known.last_heard and known.last_heard >= p.now - timedelta(days=RECENT_DAYS):
+        if (known and known.familiar and not known.liked and known.last_heard
+                and known.last_heard >= p.now - timedelta(days=RECENT_DAYS)):
             return "recent"
         return None
     if known is not None:
         if known.score < 0:
             return "negative_score"
-        if known.last_played and known.last_played >= p.now - timedelta(days=RECENT_DAYS):
+        if (not known.liked and known.last_played
+                and known.last_played >= p.now - timedelta(days=RECENT_DAYS)):
             return "recent"
         c.familiar = True
         return None
@@ -431,6 +437,12 @@ def keep_reason(c: Cand, p: Profile, cfg) -> str | None:
 def keep(c: Cand, p: Profile, cfg) -> bool:
     """Filters (MIXES.md 6.1.2); sets `familiar` and `liked`."""
     return keep_reason(c, p, cfg) is None
+
+
+def liked_rank(c: Cand) -> tuple:
+    """Least recently heard first (never heard wins), then higher score."""
+    heard = c.liked_last_heard
+    return (heard is not None, heard or datetime.min, -c.score)
 
 
 def popularity(rank: int | None) -> float:
@@ -598,6 +610,21 @@ def _take(pool: list[Cand], n: int, per_artist: dict[str, int], cap: int) -> lis
     return out
 
 
+def _take_ordered(pool: list[Cand], n: int, per_artist: dict[str, int], cap: int) -> list[Cand]:
+    """Take up to `n` in pool order (e.g. liked by least-recently-heard), never more than `cap` of an artist."""
+    out: list[Cand] = []
+    i = 0
+    while len(out) < n and i < len(pool):
+        c = pool[i]
+        if per_artist.get(c.artist, 0) >= cap:
+            i += 1
+            continue
+        pool.pop(i)
+        per_artist[c.artist] = per_artist.get(c.artist, 0) + 1
+        out.append(c)
+    return out
+
+
 def _fill_shares(fam: list[Cand], new: list[Cand], n: int, n_fam: int, per: dict[str, int],
                  cap: int) -> list[Cand]:
     """Take `n` songs aiming for `n_fam` familiar; a short pool is made up by the other."""
@@ -609,28 +636,29 @@ def _fill_shares(fam: list[Cand], new: list[Cand], n: int, n_fam: int, per: dict
 
 def select_songs(cands: list[Cand], mode: str, size: int, reserve: int, cap: int) -> tuple[list[Cand], list[Cand]]:
     """The mix's songs by the mode's shares (a pool that runs short is made up by the other) and the reserve.
-    Outside discover, about `LIKED_SHARE` of songs are current ♥; leftover ♥ do not also fill familiar/new."""
+    Outside discover, about `LIKED_SHARE` of songs are current ♥ (least recently heard first); leftover ♥ do not
+    also fill familiar/new."""
     liked_quota = mode != "discover"
-    liked_pool = sorted((c for c in cands if c.liked), key=lambda c: -c.score)
+    liked_pool = sorted((c for c in cands if c.liked), key=liked_rank)
     # With a liked quota, leftover ♥ stay out of familiar/new so the share stays near LIKED_SHARE.
     fam = sorted((c for c in cands if c.familiar and not (liked_quota and c.liked)), key=lambda c: -c.score)
     new = sorted((c for c in cands if not c.familiar and not (liked_quota and c.liked)), key=lambda c: -c.score)
     share = MODES.get(mode, MODES["normal"])
     n_liked = round(size * LIKED_SHARE) if liked_quota else 0
     per: dict[str, int] = {}
-    a_liked = _take(liked_pool, n_liked, per, cap)
+    a_liked = _take_ordered(liked_pool, n_liked, per, cap)
     need = size - len(a_liked)
     n_fam = max(0, round(size * share) - sum(1 for c in a_liked if c.familiar))
     active = a_liked + _fill_shares(fam, new, need, n_fam, per, cap)
     if len(active) < size:  # soft-fill from leftover ♥ when other pools run short
-        active += _take(liked_pool, size - len(active), per, cap)
+        active += _take_ordered(liked_pool, size - len(active), per, cap)
     r_liked_n = round(reserve * LIKED_SHARE) if liked_quota else 0
-    r_liked = _take(liked_pool, r_liked_n, per, cap)
+    r_liked = _take_ordered(liked_pool, r_liked_n, per, cap)
     r_need = reserve - len(r_liked)
     r_fam_n = max(0, round(reserve * share) - sum(1 for c in r_liked if c.familiar))
     reserve_songs = r_liked + _fill_shares(fam, new, r_need, r_fam_n, per, cap)
     if len(reserve_songs) < reserve:
-        reserve_songs += _take(liked_pool, reserve - len(reserve_songs), per, cap)
+        reserve_songs += _take_ordered(liked_pool, reserve - len(reserve_songs), per, cap)
     return active, sorted(reserve_songs, key=lambda c: -c.score)
 
 

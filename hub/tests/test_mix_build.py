@@ -28,8 +28,10 @@ def tr(n: int | str, artist: str = "", title: str = "", *, duration: int | None 
                         rank=rank, artist_ref=artist_ref)
 
 
-def cand(n: int, artist: str = "", *, familiar: bool = False, liked: bool = False, score: float = 1.0) -> b.Cand:
-    return b.Cand(track=tr(n, artist), gens={"ytm_radio": 0}, familiar=familiar, liked=liked, score=score)
+def cand(n: int, artist: str = "", *, familiar: bool = False, liked: bool = False, score: float = 1.0,
+         liked_last_heard: datetime | None = None) -> b.Cand:
+    return b.Cand(track=tr(n, artist), gens={"ytm_radio": 0}, familiar=familiar, liked=liked, score=score,
+                  liked_last_heard=liked_last_heard)
 
 
 def profile(*tracks: TasteTrack, listens: dict[str, int] | None = None) -> Profile:
@@ -213,6 +215,26 @@ def test_keep_marks_liked() -> None:
 
     assert b.keep(heart, p, cfg) and heart.liked
     assert b.keep(plain, p, cfg) and not plain.liked
+
+
+def test_recent_liked_is_kept_plain_recent_is_not() -> None:
+    p = profile(known(1, liked=True, played_days_ago=1), known(2, played_days_ago=1))
+    cfg = b.get_settings().cfg.mixes
+    heart, plain = b.Cand(track=tr(1)), b.Cand(track=tr(2))
+
+    assert b.keep(heart, p, cfg) and heart.liked and heart.liked_last_heard == NOW - timedelta(days=1)
+    assert not b.keep(plain, p, cfg)
+
+
+def test_liked_quota_prefers_least_recently_heard() -> None:
+    fresh = cand(1, "A", familiar=True, liked=True, score=100, liked_last_heard=NOW - timedelta(days=1))
+    stale = cand(2, "B", familiar=True, liked=True, score=1, liked_last_heard=NOW - timedelta(days=90))
+    pool = [fresh, stale] + [cand(100 + i, f"N{i}", score=5) for i in range(80)]
+
+    active, _ = b.select_songs(pool, "normal", 5, 0, 2)
+
+    liked = [c for c in active if c.liked]
+    assert liked and liked[0].track.ref == "dz:2"  # older ♥ before the high-score fresh one
 
 
 # --- the whole build ----------------------------------------------------------------------------------------------
