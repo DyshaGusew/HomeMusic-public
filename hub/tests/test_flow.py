@@ -24,10 +24,10 @@ FFMPEG = os.environ.get("FFMPEG_BIN", "ffmpeg")
 pytestmark = pytest.mark.skipif(shutil.which(FFMPEG) is None, reason="ffmpeg not installed")
 
 
-def make_mp3(path: Path, seconds: int = 4) -> Path:
+def make_mp3(path: Path, seconds: int = 4, bitrate: str = "128k") -> Path:
     subprocess.run(
         [FFMPEG, "-v", "error", "-y", "-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds}",
-         "-b:a", "128k", str(path)],
+         "-b:a", bitrate, str(path)],
         check=True,
     )
     return path
@@ -93,12 +93,13 @@ async def env(hub_env, src_mp3):
             # the scan "discovers" every file in the library folder; a song keeps its id across scans
             lib = music / "library"
             ids = state["ids"]
-            for p in sorted(lib.rglob("*.mp3")):
+            files = sorted(p for p in lib.rglob("*") if p.suffix in {".mp3", ".m4a"})
+            for p in files:
                 ids.setdefault(p.relative_to(lib).as_posix(), f"nd{len(ids)}")
             state["songs"] = [
                 {"id": ids[p.relative_to(lib).as_posix()], "title": p.stem.split(" - ", 1)[-1],
                  "path": p.relative_to(lib).as_posix(), "album": p.parent.name.split(" - ", 1)[-1], "duration": 4}
-                for p in sorted(lib.rglob("*.mp3"))
+                for p in files
             ]
             return httpx.Response(200, json={"subsonic-response": {**ok, "scanStatus": {"scanning": False}}})
         if ep == "getScanStatus":
@@ -309,6 +310,38 @@ async def test_download_import_scan_playlist_dedupe(env):
     # catalog album page shows ownership
     r = await c.get("/api/catalog/album/dz:10")
     assert r.json()["owned_status"] == "full"
+
+
+async def test_downloads_can_be_stored_as_aac(env, tmp_path, monkeypatch):
+    from app.config import get_settings
+    from app.db import session_scope
+    from app.library import probe
+    from app.library.tagger import read_tags
+    from app.models import Track
+
+    monkeypatch.setattr(get_settings(), "download_as_aac", True)
+    env["fake"].src = make_mp3(tmp_path / "original.mp3", bitrate="320k")
+    client = env["client"]
+    response = await client.post("/api/downloads", json={
+        "items": [{"artist": "Кино", "title": "Группа крови"}], "new_playlist_name": "AAC",
+    })
+    assert response.status_code == 200, response.text
+    await drain_jobs()
+
+    [item] = (await client.get("/api/downloads")).json()
+    assert item["status"] == "done" and item["nd_song_id"] == "nd0"
+    assert env["state"]["playlists"]["pl1"]["songs"] == ["nd0"]
+    async with session_scope() as s:
+        track = await s.get(Track, item["track_id"])
+    saved = env["music"] / "library" / track.path
+    info = await probe.probe(saved)
+    assert saved.suffix == ".m4a" and track.codec == info.codec == "aac"
+    assert track.bitrate_kbps == info.bitrate_kbps and info.bitrate_kbps < 180
+    assert saved.stat().st_size < env["fake"].src.stat().st_size
+    tags = read_tags(saved)
+    assert tags["title"] == "Группа крови" and tags["homemusic_track_id"] == track.uid
+    assert (await client.get("/api/listen/stream", params={"ref": "nd:nd0"},
+                             headers={"Range": "bytes=0-15"})).content == saved.read_bytes()[:16]
 
 
 async def test_review_does_not_block_playlist_and_clear_keeps_delayed_insertion_order(env):

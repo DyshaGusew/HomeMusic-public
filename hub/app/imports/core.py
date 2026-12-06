@@ -32,7 +32,7 @@ from app.api.schemas import (
     ImportOut,
     ImportStatsOut,
 )
-from app.config import get_settings
+from app.config import DOWNLOAD_AAC_KBPS, get_settings
 from app.db import session_scope
 from app.events import bus
 from app.imports import apply
@@ -53,7 +53,6 @@ FINISH_RECHECK_S = 120
 LOCK_RETRY_S = 1.0
 LOCK_TRIES = 6  # one row of a batch meeting a locked SQLite file is tried again this many times
 RESCUE_DELAY_S = 300  # a matching/finishing job that failed for good is queued again after this
-BYTES_PER_S = 40_000  # 320 kbps
 DEFAULT_DURATION_S = 240
 # matching and downloading order: playlists, then likes (newest first), albums, artists; dislikes are only kept
 KIND_ORDER = {"playlist": 0, "likes": 1, "albums": 2, "artists": 3, "dislikes": 4}
@@ -111,6 +110,7 @@ async def stats(s: AsyncSession, imp: Import, colls: list[ImportCollection]) -> 
             out.extras += 1
             out.extras_done += status in ("done", "not_found")  # nothing more will happen to a not found one
     out.tracks = len(tracks)
+    bytes_per_second = (DOWNLOAD_AAC_KBPS if get_settings().download_as_aac else 320) * 125
     for match, status, raw in tracks.values():
         # what it is: the verdicts add up to the tracks (a downloaded track stays under its verdict)
         if match == "owned":
@@ -129,7 +129,7 @@ async def stats(s: AsyncSession, imp: Import, colls: list[ImportCollection]) -> 
             out.done += 1
             continue
         out.to_download += 1
-        out.est_bytes += (raw.get("duration_s") or DEFAULT_DURATION_S) * BYTES_PER_S
+        out.est_bytes += (raw.get("duration_s") or DEFAULT_DURATION_S) * bytes_per_second
         if status == "waiting":
             out.waiting += 1
         elif status == "queued":

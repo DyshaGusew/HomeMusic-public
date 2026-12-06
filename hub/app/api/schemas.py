@@ -668,7 +668,7 @@ class ImportStatsOut(BaseModel):
     tracks: int = 0  # distinct tracks in the selected collections (likes, playlists)
     owned: int = 0  # of them in the library already
     to_download: int = 0  # the rest (an estimate before matching)
-    est_bytes: int = 0  # disk space `to_download` takes (320 kbps)
+    est_bytes: int = 0  # estimated disk space for `to_download` at the configured storage bitrate
     free_bytes: int | None = None  # free space on the music disk
     pending: int = 0  # tracks not matched yet
     exact: int = 0

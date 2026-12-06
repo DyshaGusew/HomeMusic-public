@@ -24,7 +24,7 @@ from app.api.schemas import DownloadItemOut
 from app.catalog.deezer import CatalogNotFound
 from app.catalog.models import CatalogAlbum, CatalogTrack, split_ref
 from app.catalog.yandex import russian_original
-from app.config import get_settings
+from app.config import DOWNLOAD_AAC_KBPS, get_settings
 from app.db import session_scope
 from app.events import bus
 from app.jobs.queue import PermanentError, enqueue, handler, notify, on_final_failure
@@ -521,8 +521,11 @@ async def try_candidates(item_id: int, user_id: int, q: TrackQuery, meta: dict[s
 
 
 async def import_downloaded(item_id: int, user_id: int, q: TrackQuery, meta: dict[str, Any], cand: Candidate,
-                            path: Path, check: Any, force: bool, *, warning: str | None = None) -> None:
+                            path: Path, check: probe.PostcheckResult, force: bool, *, warning: str | None = None) -> None:
     await update_item(item_id, status="tagging", progress=1)
+    info = check.info
+    if get_settings().download_as_aac:
+        path, info = await probe.compact_aac(path, info or await probe.probe(path), DOWNLOAD_AAC_KBPS)
     cover = await fetch_cover(meta.get("cover_url") or cand.cover_url)
     release_date = _parse_date(meta.get("release_date"))
     single = not meta.get("album")
@@ -549,9 +552,9 @@ async def import_downloaded(item_id: int, user_id: int, q: TrackQuery, meta: dic
         source=cand.provider,
         source_url=cand.page_url,
         source_upload_date=cand.upload_date,
-        duration_s=round(check.info.duration_s) if check.info and check.info.duration_s else q.duration_s,
-        bitrate_kbps=check.info.bitrate_kbps if check.info else cand.bitrate_kbps,
-        codec=check.info.codec if check.info else None,
+        duration_s=round(info.duration_s) if info and info.duration_s else q.duration_s,
+        bitrate_kbps=info.bitrate_kbps if info else cand.bitrate_kbps,
+        codec=info.codec if info else None,
         warnings=list(check.warnings or []) + ([warning] if warning else []),
         added_by=user_id,
         force=force,

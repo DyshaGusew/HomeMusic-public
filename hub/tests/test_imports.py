@@ -242,7 +242,11 @@ async def test_spotify_export_preview_and_economy_import_preserve_playlist_order
     assert (await client.post(f"/api/imports/{imp['id']}/sync")).status_code == 409
 
 
-async def test_preview_counts_what_the_library_has(env):
+@pytest.mark.parametrize(("aac", "bytes_per_second"), [(False, 40_000), (True, 20_000)])
+async def test_preview_counts_what_the_library_has(env, monkeypatch, aac, bytes_per_second):
+    from app.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "download_as_aac", aac)
     c = env["client"]
     imp = await prepared(c)
     assert "secret-token" not in str(imp) and imp["has_token"] and imp["account"] == "ivan"
@@ -253,7 +257,7 @@ async def test_preview_counts_what_the_library_has(env):
     st = imp["stats"]
     # distinct tracks of likes and playlists: Осень and Город золотой are owned, the other two would be downloaded
     assert (st["tracks"], st["owned"], st["to_download"]) == (4, 2, 2)
-    assert st["est_bytes"] == (245 + 180) * 40_000 and st["free_bytes"] > 0
+    assert st["est_bytes"] == (245 + 180) * bytes_per_second and st["free_bytes"] > 0
     from app.services import svc
 
     assert svc.deezer.searched == 0  # nothing is matched against the catalog before the user starts

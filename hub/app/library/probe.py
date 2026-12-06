@@ -8,6 +8,7 @@ import logging
 import math
 import os
 import re
+import shutil
 from pathlib import Path
 
 from pydantic import BaseModel
@@ -17,6 +18,7 @@ log = logging.getLogger(__name__)
 _SILENCE_START = re.compile(r"silence_start:\s*(-?[\d.]+)")
 _SILENCE_END = re.compile(r"silence_end:\s*(-?[\d.]+)")
 _DURATION = re.compile(r"Duration:\s*(\d+):(\d{2}):(\d{2}(?:\.\d+)?)")
+_aac_encoder = asyncio.Semaphore(1)
 
 
 class ProbeError(Exception):
@@ -126,6 +128,35 @@ async def probe(path: Path | str, timeout: float = 60) -> ProbeInfo:
     except json.JSONDecodeError as e:
         raise ProbeError(f"bad ffprobe output: {e}") from e
     return parse_ffprobe_json(data)
+
+
+async def compact_aac(path: Path, info: ProbeInfo, target_kbps: int) -> tuple[Path, ProbeInfo]:
+    """Prepare a tagged-library M4A input in staging, keeping AAC already within the target."""
+    copy_audio = info.codec == "aac" and info.bitrate_kbps is not None and info.bitrate_kbps <= target_kbps
+    if copy_audio and path.suffix.lower() == ".m4a":
+        return path, info
+
+    out = path.with_name(f".{path.stem}.storage.m4a")
+    bitrate = max(32, min(target_kbps, info.bitrate_kbps or target_kbps))
+    codec = ("-c:a", "copy") if copy_audio else ("-c:a", "aac", "-b:a", f"{bitrate}k")
+    nice = shutil.which("nice")
+    priority = (nice, "-n", "10") if nice else ()
+    try:
+        async with _aac_encoder:
+            code, _, err = await _run(
+                *priority, ffmpeg_bin(), "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", str(path),
+                "-map", "0:a:0", "-vn", "-map_metadata", "-1", "-threads", "1",
+                *codec, "-movflags", "+faststart", str(out), timeout=300,
+            )
+        if code:
+            raise ProbeError(err.decode("utf-8", "replace").strip() or f"ffmpeg exited with {code}")
+        saved = await probe(out)
+        if saved.codec != "aac" or saved.duration_s <= 0 or abs(saved.duration_s - info.duration_s) > 1:
+            raise ProbeError("AAC conversion produced invalid audio or changed the duration")
+    except BaseException:
+        out.unlink(missing_ok=True)
+        raise
+    return out, saved
 
 
 def parse_silencedetect(stderr: str) -> list[tuple[float, float]]:

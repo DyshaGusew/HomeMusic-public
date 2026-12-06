@@ -70,6 +70,7 @@ Edit `.env` before starting:
 
 ```env
 MUSIC_ROOT=/srv/homemusic
+DOWNLOAD_AS_AAC=true
 PUBLIC_MUSIC_URL=https://music.example.com
 PUBLIC_HUB_URL=https://hub.example.com
 ND_PASSWORDENCRYPTIONKEY=<stable random value>
@@ -91,6 +92,12 @@ python3 -c 'import base64,secrets; print(base64.urlsafe_b64encode(secrets.token_
 ```
 
 The LLM variables may stay empty. LLM is not used for taste profiles, mixes, the wave, statistics, or audio similarity. `LASTFM_API_KEY` is optional but improves catalog-based recommendations. Navidrome scrobbling additionally uses `ND_LASTFM_APIKEY` and `ND_LASTFM_SECRET`, which are already wired into `docker-compose.prod.yml`.
+
+`DOWNLOAD_AS_AAC=true` saves new provider downloads, including playlist imports, as AAC in `.m4a` at up to
+160 kbps (about 4.8 MB for four minutes). AAC files already within that target can keep their audio unchanged.
+Set it to `false` to keep source files in their original format. On an existing deployment, edit the server's
+`.env` and recreate the Hub to apply the setting. It applies to new downloads. Existing library files and manual
+uploads keep their original format.
 
 Validate and start the stack:
 

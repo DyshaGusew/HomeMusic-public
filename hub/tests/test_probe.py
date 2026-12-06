@@ -7,6 +7,7 @@ import pytest
 
 from app.library.probe import (
     ProbeError,
+    compact_aac,
     detect_silences,
     fmt_ts,
     middle_silences,
@@ -120,6 +121,12 @@ async def test_probe_missing_file(tmp_path: Path) -> None:
 
 
 # --------------------------------------------------------------------------- real ffmpeg
+
+
+async def test_compact_aac_keeps_an_existing_small_m4a(media: Path) -> None:
+    source = media / "sine.m4a"
+    info = await probe(source)
+    assert await compact_aac(source, info, 160) == (source, info)
 
 
 @needs_ff

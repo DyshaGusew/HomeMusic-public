@@ -11,6 +11,8 @@ import yaml
 from pydantic import BaseModel, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+DOWNLOAD_AAC_KBPS = 160
+
 
 class SourcesCfg(BaseModel):
     # Russian tracks: official YouTube Music copies are often edited since the 2026 law, so they come last,
@@ -164,6 +166,7 @@ class Settings(BaseSettings):
     data_dir: Path = Path("/data")
     config_file: Path = Path("/config/config.yaml")
     static_dir: Path = Path(__file__).parent / "static"
+    download_as_aac: bool = False
 
     navidrome_url: str = "http://navidrome:4533"
     navidrome_admin_user: str = "admin"
