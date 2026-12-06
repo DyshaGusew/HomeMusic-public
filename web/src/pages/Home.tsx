@@ -1,6 +1,8 @@
 import { api } from '../api/client';
 import { ChartsSection } from '../components/Charts';
 import { Icon, type IconName } from '../components/Icon';
+import { FavoriteArtistRow, NewReleaseRow } from '../components/NewReleases';
+import { TrackRow } from '../components/catalog';
 import { WaveCard } from '../components/Wave';
 import { WaveHero } from '../components/WaveHero';
 import { ErrorState, SectionTitle, Spinner } from '../components/ui';
@@ -18,6 +20,7 @@ import { MixCard } from './Mix';
 export function HomePage() {
   const { me } = useSession();
   const res = useAsync((s) => api.ndHome(s), []);
+  const releases = useAsync((s) => api.newReleases(s), []);
   useHubEvent('library', () => res.reload(true));
   const d = res.data;
   const desktop = useDesktop();
@@ -44,6 +47,20 @@ export function HomePage() {
         <Shortcut to="/artists" icon="user" title="Исполнители" />
         <Shortcut to="/lib/albums" icon="disc" title="Все альбомы" />
       </div>
+      {releases.data && (
+        <>
+          <NewReleaseRow title="Новинки любимых исполнителей" albums={releases.data.favorite_releases} showArtist />
+          <FavoriteArtistRow artists={releases.data.favorite_artists} />
+          {releases.data.new_tracks.length > 0 && (
+            <section aria-label="Новые треки">
+              <SectionTitle>Новые треки</SectionTitle>
+              {releases.data.new_tracks.map((track) => (
+                <TrackRow key={track.ref} track={track} queue={releases.data?.new_tracks} />
+              ))}
+            </section>
+          )}
+        </>
+      )}
       <ChartsSection />
 
       {res.loading ? (

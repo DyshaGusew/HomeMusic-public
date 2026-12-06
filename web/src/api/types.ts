@@ -205,6 +205,13 @@ export interface ArtistPageOut {
   albums: AlbumOut[];
   singles: AlbumOut[];
   compilations: AlbumOut[];
+  new_releases?: AlbumOut[];
+}
+
+export interface NewReleasesOut {
+  favorite_artists: CatalogArtist[];
+  favorite_releases: AlbumOut[];
+  new_tracks: TrackOut[];
 }
 
 // --- library ----------------------------------------------------------------------------------

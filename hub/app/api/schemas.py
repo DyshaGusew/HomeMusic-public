@@ -317,6 +317,13 @@ class ArtistPageOut(BaseModel):
     albums: list[AlbumOut] = []
     singles: list[AlbumOut] = []
     compilations: list[AlbumOut] = []
+    new_releases: list[AlbumOut] = []
+
+
+class NewReleasesOut(BaseModel):
+    favorite_artists: list[CatalogArtist]
+    favorite_releases: list[AlbumOut]
+    new_tracks: list[TrackOut]
 
 
 class SearchOut(BaseModel):

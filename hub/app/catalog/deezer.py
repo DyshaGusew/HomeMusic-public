@@ -400,6 +400,20 @@ class DeezerClient:
 
         return await self._cached_list(f"dz:artist_albums:{id_}", self.cfg.ttl_artist_s, CatalogAlbum, produce)
 
+    async def recent_artist_releases(self, id_: str) -> list[CatalogAlbum]:
+        async def produce() -> list[CatalogAlbum]:
+            artist, page = await asyncio.gather(self.get_artist(id_), self._get(f"artist/{id_}/albums", {"limit": 20}))
+            return dedupe_and_sort([map_album(a, {"id": artist.id, "name": artist.name}) for a in page.get("data") or []])
+
+        return await self._cached_list(f"dz:recent_artist_releases:{id_}", 6 * 3600, CatalogAlbum, produce)
+
+    async def editorial_releases(self) -> list[CatalogAlbum]:
+        async def produce() -> list[CatalogAlbum]:
+            page = await self._get("editorial/0/releases", {"limit": 16})
+            return list({a["id"]: map_album(a) for a in page.get("data") or []}.values())
+
+        return await self._cached_list("dz:editorial_releases", 6 * 3600, CatalogAlbum, produce)
+
     async def get_artist_page(self, id_: str | int) -> ArtistPage:
         artist, top, albums = await asyncio.gather(
             self.get_artist(id_), self.get_artist_top(id_), self.get_artist_albums(id_)

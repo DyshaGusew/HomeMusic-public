@@ -44,6 +44,7 @@ async def lifespan(app: FastAPI):
     from app.jobs.queue import WorkerPool, recover_stale
     from app.mixes import smart, wave
     from app.mixes.core import schedule_loop
+    from app.new_releases import nightly_loop
     from app.plays import scrobbles_loop
     from app.services import svc
 
@@ -65,6 +66,7 @@ async def lifespan(app: FastAPI):
         tasks.append(asyncio.create_task(schedule_loop(), name="mixes"))
         tasks.append(asyncio.create_task(playlist_adds_loop(), name="playlist-adds"))
         tasks.append(asyncio.create_task(charts.charts_loop(), name="charts"))
+        tasks.append(asyncio.create_task(nightly_loop(), name="new-releases"))
     log.info("hub started")
     try:
         yield

@@ -47,6 +47,7 @@ import type {
   NdArtistOut,
   NdArtistPageOut,
   NdHomeOut,
+  NewReleasesOut,
   NdLikedOut,
   ProviderSearchOut,
   RegisterIn,
@@ -269,6 +270,10 @@ export const api = {
     cachedGet<ArtistPageOut>(`/api/catalog/artist/${enc(ref)}`, signal, fresh),
   album: (ref: string, signal?: AbortSignal, fresh = false) =>
     cachedGet<AlbumOut>(`/api/catalog/album/${enc(ref)}`, signal, fresh),
+  newReleases: (signal?: AbortSignal) =>
+    request<NewReleasesOut>('GET', '/api/catalog/new-releases', { signal }),
+  artistReleases: (name: string, signal?: AbortSignal) =>
+    request<AlbumOut[]>('GET', withQuery('/api/catalog/new-releases/artist', { name }), { signal }),
 
   // «Чарты и жанры»: the list (covers of the charts made already) and a chart (the first request may take a minute)
   charts: (signal?: AbortSignal) => request<ChartsOut>('GET', '/api/charts', { signal }),

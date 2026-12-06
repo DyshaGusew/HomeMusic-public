@@ -3,6 +3,7 @@ import { api } from '../api/client';
 import type { AlbumOut } from '../api/types';
 import { ReleaseCard, TrackRow } from '../components/catalog';
 import { LikeButton } from '../components/LikeButton';
+import { NewReleaseRow } from '../components/NewReleases';
 import { Button, Cover, ErrorState, IconButton, Loading, SectionTitle } from '../components/ui';
 import { startDownload } from '../lib/actions';
 import { useAsync } from '../lib/hooks';
@@ -94,6 +95,8 @@ export function ArtistPage({ refId }: { refId: string }) {
           </Button>
         </div>
       </div>
+
+      <NewReleaseRow albums={res.data.new_releases ?? []} />
 
       {top_tracks.length > 0 && (
         <section aria-label="Популярные треки">

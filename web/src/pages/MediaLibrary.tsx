@@ -4,6 +4,7 @@ import type { NdAlbumOut, NdArtistOut, NdSongOut } from '../api/types';
 import { playAll, TrackRow } from '../components/catalog';
 import { Icon } from '../components/Icon';
 import { LikeButton } from '../components/LikeButton';
+import { NewReleaseRow } from '../components/NewReleases';
 import { Button, Cover, Empty, ErrorState, IconButton, PageHeader, SectionTitle, SkeletonRows, Spinner, cx } from '../components/ui';
 import { fmtLength, tracksWord } from '../lib/format';
 import { useHubEvent } from '../lib/events';
@@ -273,6 +274,8 @@ const albumsWord = (n: number) => {
 
 export function NdArtistPage({ id }: { id: string }) {
   const res = useAsync((s) => api.ndArtist(id, s), [id]);
+  const name = res.data?.artist.name;
+  const releases = useAsync((s) => name ? api.artistReleases(name, s) : Promise.resolve([]), [name]);
   const { starting } = useWave();
   if (res.loading) return (<><PageHeader title="Исполнитель" back="/artists" /><SkeletonRows /></>);
   if (!res.data) return (<><PageHeader title="Исполнитель" back="/artists" /><ErrorState text={res.error ?? 'Исполнитель не найден'} onRetry={() => res.reload()} /></>);
@@ -302,6 +305,7 @@ export function NdArtistPage({ id }: { id: string }) {
           )
         }
       />
+      <NewReleaseRow albums={releases.data ?? []} />
       <div className="grid grid-cols-2 gap-4 px-4 pb-4 sm:grid-cols-3">
         {albums.map((a) => (
           <NdAlbumCard key={a.id} album={a} showArtist={false} />
