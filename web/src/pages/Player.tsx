@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import { Icon } from '../components/Icon';
 import { DislikeButton } from '../components/DislikeButton';
 import { LikeButton } from '../components/LikeButton';
+import { LyricsSheet } from '../components/LyricsSheet';
 import { TrackMenuButton } from '../components/TrackMenu';
 import { Button, Cover, Empty, IconButton, Spinner, cx } from '../components/ui';
 import { fmtDuration, providerLabel } from '../lib/format';
@@ -46,6 +47,7 @@ export function PlayerPage() {
   const canPrev = useListen(hasPrev);
   const [scrub, setScrub] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
+  const [lyricsOpen, setLyricsOpen] = useState(false);
   const { starting, title: waveTitle } = useWave();
 
   if (!track)
@@ -194,6 +196,14 @@ export function PlayerPage() {
           className={repeat !== 'off' ? '!text-accent' : 'text-muted'}
         />
       </div>
+
+      <div className="flex justify-center px-6 pt-3">
+        <Button small variant="ghost" icon="note" onClick={() => setLyricsOpen(true)}>Текст</Button>
+      </div>
+      {lyricsOpen && <LyricsSheet key={track.ref} track={{ ...track, nd_song_id: info?.nd_song_id ?? track.nd_song_id }}
+        preview={info?.kind === 'preview'}
+        duration={info?.kind === 'preview' ? (track.duration_s ?? 0) : (duration || track.duration_s || 0)}
+        onClose={() => setLyricsOpen(false)} />}
 
       {canWave() && waveSeed && (
         <div className="px-6 pt-4">

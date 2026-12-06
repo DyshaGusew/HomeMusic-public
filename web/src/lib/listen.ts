@@ -385,8 +385,23 @@ function el(): HTMLAudioElement {
     else set({ phase: 'ended' });
   });
   a.addEventListener('error', () => {
+    if (!a.error || !a.getAttribute('src')) return;
     stopPrefetch();
-    if (a.getAttribute('src')) { reportEnd(false, true); set({ phase: 'error', error: state.error ?? 'Не удалось воспроизвести' }); }
+    if (playingObjectUrl && a.src === playingObjectUrl && state.track) {
+      const objectUrl = playingObjectUrl;
+      playingObjectUrl = null;
+      const autoplay = state.phase !== 'paused';
+      suspendClock();
+      pendingSeek = state.position;
+      if (autoplay) set({ phase: 'resolving' });
+      a.src = listenStreamUrl(state.track.ref, saveData ? 'mobile-aac' : undefined);
+      URL.revokeObjectURL(objectUrl);
+      if (autoplay) play(a);
+      else a.load();
+      return;
+    }
+    reportEnd(false, true);
+    set({ phase: 'error', error: state.error ?? 'Не удалось воспроизвести' });
   });
   // the app's player started: one player on screen, so this one closes (the app shows its own again)
   window.addEventListener(NATIVE_PLAYING_EVENT, stopListening);
@@ -515,8 +530,11 @@ async function prefetchLocal(ref: string, quality: 'mobile-aac' | undefined, pla
     });
     const range = /^bytes 0-(\d+)\/(\d+)$/.exec(response.headers.get('Content-Range') ?? '');
     const size = Number(response.headers.get('Content-Length'));
-    const complete = response.status === 200 || (response.status === 206 && range && Number(range[1]) + 1 === Number(range[2]));
-    if (!complete || size <= 0 || size > limit || response.headers.get('X-HomeMusic-Variant') === 'original-pending') {
+    const complete = response.status === 200
+      || (response.status === 206 && range && Number(range[1]) + 1 === size && Number(range[2]) === size);
+    const type = response.headers.get('Content-Type')?.toLowerCase();
+    if (!complete || !Number.isSafeInteger(size) || size <= 0 || size > limit || !type?.startsWith('audio/')
+      || response.headers.get('X-HomeMusic-Variant') === 'original-pending') {
       await response.body?.cancel();
       return;
     }

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { api } from '../api/client';
 import type { AlbumOut } from '../api/types';
+import { ArtistLikedTracks } from '../components/ArtistLikedTracks';
 import { ReleaseCard, TrackRow } from '../components/catalog';
 import { LikeButton } from '../components/LikeButton';
 import { NewReleaseRow } from '../components/NewReleases';
@@ -96,6 +97,7 @@ export function ArtistPage({ refId }: { refId: string }) {
         </div>
       </div>
 
+      <ArtistLikedTracks key={artist.ref} name={artist.name} artistRef={artist.ref} />
       <NewReleaseRow albums={res.data.new_releases ?? []} />
 
       {top_tracks.length > 0 && (

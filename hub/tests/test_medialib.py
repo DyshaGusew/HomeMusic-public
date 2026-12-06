@@ -114,6 +114,14 @@ async def test_liked_lists_the_newest_like_first(env):
     assert [a["id"] for a in d["albums"]] == ["alK"] and [a["name"] for a in d["artists"]] == ["Кино"]
 
 
+@pytest.mark.parametrize("params", [{"artist_name": "Kino"}, {"nd_artist_id": "arK"}, {"artist_name": "Кин"}])
+async def test_artist_likes_filter_library_tracks(env, params):
+    r = await env["client"].get("/api/nd/liked", params=params)
+    assert r.status_code == 200, r.text
+    expected = [] if params.get("artist_name") == "Кин" else ["ndZ", "ndK"]
+    assert [t["nd_song_id"] for t in r.json()["songs"]] == expected
+
+
 async def test_catalog_like_is_listed_before_download_and_unlike_removes_it(env):
     from sqlalchemy import select
 
@@ -186,12 +194,15 @@ async def test_pending_import_likes_are_visible_only_to_their_user_and_own_unlik
             s.add(coll)
             await s.flush()
             s.add(ImportItem(import_id=imp.id, collection_id=coll.id, external_id=ref, ref=ref, status="waiting",
-                             raw_json={"title": "Imported song", "artist": "Artist"}))
+                             raw_json={"title": "Imported song", "artist": "Guest feat. Artist"}))
     c = env["client"]
     songs = (await c.get("/api/nd/liked")).json()["songs"]
     assert "dz:998" in [t["ref"] for t in songs] and "dz:997" not in [t["ref"] for t in songs]
+    params = {"artist_name": "Artist", "artist_ref": "dz:artist"}
+    assert [t["ref"] for t in (await c.get("/api/nd/liked", params=params)).json()["songs"]] == ["dz:998"]
     assert (await c.post("/api/star", json={"targets": [{"ref": "dz:998"}], "unstar": True})).status_code == 200
     assert "dz:998" not in [t["ref"] for t in (await c.get("/api/nd/liked")).json()["songs"]]
+    assert not (await c.get("/api/nd/liked", params=params)).json()["songs"]
 
 
 async def test_home_rows_and_radio_with_liked_artists_first(env):

@@ -425,6 +425,12 @@ export interface ListenOut {
   stream_url: string;
 }
 
+export interface LyricsOut {
+  source: 'lrc' | 'tags' | 'lrclib';
+  text: string;
+  lines: { at_s: number; text: string }[];
+}
+
 export interface DownloadBatchOut {
   batch_id: number;
   queued: number;

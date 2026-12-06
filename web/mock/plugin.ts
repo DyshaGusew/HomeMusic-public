@@ -1609,6 +1609,14 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<boolea
       songs.unshift({ ...t, ...s.target_data, artists: [String(s.target_data?.artist ?? t.artist)],
         ref: s.ref, owned: !!s.nd_id, nd_song_id: s.nd_id ?? null });
     }
+    const artistName = url.searchParams.get('artist_name')?.toLowerCase();
+    const artistRef = url.searchParams.get('artist_ref');
+    const artistId = url.searchParams.get('nd_artist_id');
+    if (artistName || artistRef || artistId) {
+      const selected = songs.filter((t) => (artistRef && t.artist_ref === artistRef)
+        || (artistId && t.nd_artist_id === artistId) || String(t.artist).toLowerCase() === artistName);
+      return send(res, 200, { songs: selected, albums: [], artists: [] }), true;
+    }
     return send(res, 200, { songs, albums: libAlbums.filter((a) => a.id === 2).map((a) => ndAlbumOut(a)), artists: ndArtists().filter((a) => a.starred) }), true;
   }
   if (p === '/api/nd/artists') return send(res, 200, ndArtists()), true;

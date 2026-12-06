@@ -19,7 +19,9 @@ from app.api.schemas import NdAlbumOut, NdArtistOut, NdArtistPageOut, NdHomeOut,
 from app.auth import current_user, user_navidrome
 from app.db import get_session
 from app.library.navidrome import NavidromeClient, SubsonicError
+from app.matching.normalize import normalize_artist, to_latin
 from app.mixes.resolve import library_track
+from app.mixes.taste import artist_key
 from app.models import CatalogCache, ImportItem, Track, User
 
 router = APIRouter(prefix="/api/nd", tags=["medialib"])
@@ -148,7 +150,8 @@ async def artist(artist_id: str, user: User = Depends(current_user)):
 
 
 @router.get("/liked", response_model=NdLikedOut)
-async def liked(user: User = Depends(current_user), s: AsyncSession = Depends(get_session, scope="function")):
+async def liked(artist_name: str | None = None, artist_ref: str | None = None, nd_artist_id: str | None = None,
+                user: User = Depends(current_user), s: AsyncSession = Depends(get_session, scope="function")):
     from app.favorites import parse_time, snapshot
     from app.imports.apply import _user_likes
 
@@ -212,6 +215,19 @@ async def liked(user: User = Depends(current_user), s: AsyncSession = Depends(ge
         return st is None or st.liked
 
     ranked.sort(key=lambda pair: pair[0] or datetime.min, reverse=True)
+    if artist_name or artist_ref or nd_artist_id:
+        key = artist_key(artist_name)
+
+        def matches(song: NdSongOut) -> bool:
+            if (artist_ref and song.artist_ref == artist_ref) or (nd_artist_id and song.nd_artist_id == nd_artist_id):
+                return True
+            if not key:
+                return False
+            if any(artist_key(name) == key for name in [song.artist, *song.artists]):
+                return True
+            return any((to_latin(name) or name) == key for name in normalize_artist(song.artist).featured)
+
+        return NdLikedOut(songs=[song for _, song in ranked if matches(song)])
     return NdLikedOut(songs=[song for _, song in ranked],
                       albums=[album_out(a) for a in sorted(body.get("album") or [], key=lambda x: x.get("starred") or "", reverse=True)
                               if visible("album", a)],

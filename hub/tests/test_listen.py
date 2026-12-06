@@ -391,6 +391,56 @@ async def test_dropped_upstream_connection_is_resumed(env):
     assert seen == ["bytes=0-", "bytes=1000-"]
 
 
+@pytest.mark.parametrize("reply", ["ignored", "wrong_offset", "changed_size"])
+async def test_broken_resume_does_not_append_bytes_to_server_copy(env, reply):
+    from app import listen
+
+    c, hm, mock = env["client"], env["hm"], env["mock"]
+
+    def cdn(req: httpx.Request) -> httpx.Response:
+        if req.headers["range"] == "bytes=0-":
+            return partway(req, 1000, drop=True)
+        if reply == "ignored":
+            return httpx.Response(200, content=AUDIO, headers={"content-type": "audio/mpeg"})
+        if reply == "wrong_offset":
+            req.headers["range"] = "bytes=999-"
+            return ranged(req)
+        return ranged(req, AUDIO + b"extra")
+
+    mock.route(host="drop.test").mock(side_effect=cdn)
+    hm.cands = [cand("1", "https://drop.test/a.mp3")]
+    await c.get("/api/listen", params={"ref": "dz:100"})
+    media = await listen.open_media("dz:100", None)
+    assert media.body is not None
+    data = bytearray()
+    with pytest.raises(listen.ListenError) as error:
+        async for chunk in media.body:
+            data.extend(chunk)
+    assert error.value.status == 502
+    assert data == AUDIO[:1000]
+    copy = listen._copies["dz:100"]
+    assert copy.failed is not None and copy.have == 1000
+
+
+async def test_encoded_audio_is_not_forwarded_as_raw_audio(env):
+    from app import listen
+
+    c, hm, mock = env["client"], env["hm"], env["mock"]
+
+    def encoded(req: httpx.Request) -> httpx.Response:
+        response = ranged(req)
+        response.headers["content-encoding"] = "gzip"
+        return response
+
+    mock.route(host="encoded.test").mock(side_effect=encoded)
+    hm.cands = [cand("1", "https://encoded.test/a.mp3")]
+    await c.get("/api/listen", params={"ref": "dz:100"})
+    choice = await listen.choose("dz:100")
+    with pytest.raises(listen.ListenError) as error:
+        await listen.open_stream(choice, "bytes=0-")
+    assert error.value.status == 502
+
+
 async def test_track_loaded_ahead_waits_for_the_played_one(env):
     from app import listen
 

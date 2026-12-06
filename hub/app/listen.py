@@ -89,8 +89,9 @@ _PLAYABLE_TYPES = ("audio/", "video/")  # googlevideo may label audio-only forma
 LOCAL_DIR = "listen"  # under staging: server copies, and copies of files of sources without plain HTTP audio
 LOCAL_KEEP_S = MEM_TTL_S  # a copy, since its last use
 LOCAL_MAX_BYTES = 500 * 2**20
-LOCAL_MEDIA_TYPES = {".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".mp4": "audio/mp4", ".opus": "audio/ogg",
-                     ".ogg": "audio/ogg", ".webm": "audio/webm", ".flac": "audio/flac"}
+LOCAL_MEDIA_TYPES = {".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".mp4": "audio/mp4", ".aac": "audio/aac",
+                     ".opus": "audio/ogg", ".ogg": "audio/ogg", ".oga": "audio/ogg", ".webm": "audio/webm",
+                     ".flac": "audio/flac", ".wav": "audio/wav", ".aiff": "audio/aiff", ".aif": "audio/aiff"}
 COPY_NAME = "stream"  # a server copy, in the folder of its ref under LOCAL_DIR
 COPY_CHUNK = 64 * 1024  # what a stream reads from a server copy at once
 COPY_RESUMES = 4  # a dropped upstream connection is resumed this many times in a row (with no progress between)
@@ -256,7 +257,7 @@ async def open_media(ref: str, range_header: str | None, *, ahead: bool = False,
     for retry in (False, True):
         if c.kind == "library":
             assert c.path is not None
-            media = Media(c, path=c.path)
+            media = Media(c, path=c.path, media_type=LOCAL_MEDIA_TYPES.get(c.path.suffix.lower()))
             return await _lighten(c, media, c.path, _light_ident(_library_ident(c.path), quality), ahead) if lite else media
         if _downloads_only(c):
             await _predownload(c, background=ahead)
@@ -487,8 +488,18 @@ async def open_stream(choice: Choice, range_header: str | None) -> tuple[httpx.R
                 choice.source = None
                 continue
             ctype = resp.headers.get("content-type", "").split(";")[0].strip().lower()
+            encoding = resp.headers.get("content-encoding", "identity").strip().lower()
+            valid_range = True
+            if resp.status_code == 206:
+                span, size = _span(resp), _total_size(resp)
+                requested = _byte_range(range_header, size) if size is not None else None
+                valid_range = span is not None and (
+                    requested is None or (requested is not False and span[0] == requested[0] and span[1] <= requested[1])
+                )
             if resp.status_code == 416 or (
                 resp.status_code in (200, 206)
+                and encoding in ("", "identity")
+                and valid_range
                 and (ctype.startswith(_PLAYABLE_TYPES) or ctype in ("", "application/octet-stream"))
             ):
                 choice.source = replace(src, url=str(resp.url))  # later Range requests skip the redirects
@@ -1063,21 +1074,28 @@ async def _download_copy(c: Choice, cp: _Copy) -> None:
             try:
                 if resp.status_code == 416:
                     raise ListenError(502, "Источник не отдаёт файл (HTTP 416)")
-                if resp.status_code == 200 and cp.have:  # the Range was ignored: start over
-                    await asyncio.to_thread(f.truncate, 0)
-                    await asyncio.to_thread(f.seek, 0)
-                    cp.have = 0
+                span = _span(resp)
+                size = _total_size(resp)
+                if ((resp.status_code == 206 and (span is None or span[0] != cp.have))
+                        or (cp.have and (resp.status_code != 206 or not _same_file(c.candidate, cp.cand)
+                                         or size != cp.size))):
+                    raise ListenError(502, "Источник вернул неверный диапазон файла")
                 if cp.size is None:
-                    cp.size = _total_size(resp)
+                    cp.cand = c.candidate
+                    cp.size = size
                     ctype = resp.headers.get("content-type", "").split(";")[0].strip().lower()
                     cp.media_type = ctype if ctype.startswith("audio/") else src.media_type
                     await cp.changed()
                 async for chunk in resp.aiter_raw():
+                    if span and cp.have + len(chunk) > span[1] + 1:
+                        raise ListenError(502, "Источник вернул больше байтов, чем указал")
                     await _yield_to_played(cp.prio)
                     await asyncio.to_thread(_write_all, f, chunk)
                     cp.have += len(chunk)
                     drops = 0
                     await cp.changed()
+                if span and cp.have != span[1] + 1:
+                    raise httpx.RemoteProtocolError("Incomplete audio response")
             except httpx.TransportError as e:
                 drops += 1
                 if drops > COPY_RESUMES:
@@ -1188,7 +1206,7 @@ async def _read_copy(c: Choice, cp: _Copy, first: int, last: int, *, foreground:
                 cp.prio.background = True  # nobody plays it any more (a skip): a played track's copy goes first
                 _stir()
     if pos <= last and _same_file(c.candidate, cp.cand):
-        resp, _ = await open_stream(c, f"bytes={pos}-{last}")
+        resp = await _resume_stream(c, cp.cand, pos, last, cp.size)
         async for chunk in _relay(c, resp):
             yield chunk
 
@@ -1209,32 +1227,58 @@ async def _relay(c: Choice, resp: httpx.Response) -> AsyncIterator[bytes]:
     """The upstream body; a connection the source drops midway is resumed from the byte it broke at."""
     span = _span(resp)
     pos = span[0] if span else 0
+    cand = c.candidate
+    size = _total_size(resp)
     drops = 0
     try:
         while True:
             try:
                 async for chunk in resp.aiter_raw():
+                    if span and pos + len(chunk) > span[1] + 1:
+                        raise ListenError(502, "Источник вернул больше байтов, чем указал")
                     pos += len(chunk)
                     drops = 0
                     yield chunk
+                if span and pos != span[1] + 1:
+                    raise httpx.RemoteProtocolError("Incomplete audio response")
                 return
             except httpx.TransportError as e:
+                if span and pos == span[1] + 1:
+                    return
                 drops += 1
                 if span is None or drops > COPY_RESUMES:
                     raise
                 log.info("listen %s: upstream dropped at byte %d (%r), resuming", c.ref, pos, e)
             await resp.aclose()
-            resp, _ = await open_stream(c, f"bytes={pos}-{span[1]}")
+            resp = await _resume_stream(c, cand, pos, span[1], size)
     finally:
         await resp.aclose()
+
+
+async def _resume_stream(c: Choice, cand: Candidate | None, first: int, last: int,
+                         size: int | None) -> httpx.Response:
+    resp, _ = await open_stream(c, f"bytes={first}-{last}")
+    if (_span(resp) == (first, last) and _total_size(resp) == size
+            and (c.candidate is cand or _same_file(c.candidate, cand))):
+        return resp
+    await resp.aclose()
+    raise ListenError(502, "Источник вернул неверный диапазон файла")
 
 
 def _span(resp: httpx.Response) -> tuple[int, int] | None:
     """The bytes (first, last) of the file a response carries, when it says."""
     if resp.status_code == 206:
-        rng = resp.headers.get("content-range", "").removeprefix("bytes ").partition("/")[0]
+        header = resp.headers.get("content-range", "")
+        if not header.startswith("bytes "):
+            return None
+        rng = header.removeprefix("bytes ").partition("/")[0]
         a, _, b = rng.partition("-")
-        return (int(a), int(b)) if a.isdigit() and b.isdigit() else None
+        total = _total_size(resp)
+        if a.isdigit() and b.isdigit() and total is not None and int(a) <= int(b) < total:
+            length = resp.headers.get("content-length")
+            if length is None or (length.isdigit() and int(length) == int(b) - int(a) + 1):
+                return int(a), int(b)
+        return None
     length = resp.headers.get("content-length", "")
     return (0, int(length) - 1) if resp.status_code == 200 and length.isdigit() and int(length) else None
 

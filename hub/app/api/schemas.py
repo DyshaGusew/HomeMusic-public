@@ -399,6 +399,17 @@ class DownloadIn(BaseModel):
         return self
 
 
+class LyricsLine(BaseModel):
+    at_s: float
+    text: str
+
+
+class LyricsOut(BaseModel):
+    source: Literal["lrc", "tags", "lrclib"]
+    text: str
+    lines: list[LyricsLine]
+
+
 class ListenOut(BaseModel):
     """What plays for a catalog track before it is downloaded (GET /api/listen)."""
 

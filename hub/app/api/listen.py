@@ -5,16 +5,29 @@ from __future__ import annotations
 import asyncio
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 
-from app import listen
-from app.api.schemas import ListenOut, ListenPrefetchIn, ListenPrefetchOut
+from app import listen, lyrics
+from app.api.schemas import ListenOut, ListenPrefetchIn, ListenPrefetchOut, LyricsOut
 from app.auth import current_user
 from app.models import User
 
 router = APIRouter(prefix="/api/listen", tags=["listen"])
+
+
+@router.get("/lyrics", response_model=LyricsOut | None)
+async def lyrics_for_track(title: str = Query(min_length=1, max_length=512),
+                           artist: str = Query(max_length=512), album: str | None = Query(None, max_length=512),
+                           ref: str | None = Query(None, max_length=512),
+                           nd_song_id: str | None = Query(None, max_length=64),
+                           duration: float | None = Query(None, gt=0, le=86400),
+                           user: User = Depends(current_user)):
+    try:
+        return await lyrics.lookup(ref, nd_song_id, artist, title, album, duration)
+    except lyrics.LyricsUnavailable as e:
+        raise HTTPException(503, str(e)) from e
 
 
 async def _choose(ref: str, *, background: bool = False) -> listen.Choice:

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { api, pagePaths } from '../api/client';
 import type { NdAlbumOut, NdArtistOut, NdSongOut, PlaylistPageOut } from '../api/types';
+import { ArtistLikedTracks } from '../components/ArtistLikedTracks';
 import { playAll, TrackRow } from '../components/catalog';
 import { Icon } from '../components/Icon';
 import { LikeButton } from '../components/LikeButton';
@@ -309,6 +310,7 @@ export function NdArtistPage({ id }: { id: string }) {
           )
         }
       />
+      <ArtistLikedTracks key={artist.id} name={artist.name} ndArtistId={artist.id} />
       <NewReleaseRow albums={releases.data ?? []} />
       <div className="grid grid-cols-2 gap-4 px-4 pb-4 sm:grid-cols-3">
         {albums.map((a) => (

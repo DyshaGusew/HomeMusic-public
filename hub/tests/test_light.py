@@ -90,6 +90,22 @@ async def test_browser_aac_ahead_is_ready_for_range_requests(env, fake_encoder):
     assert len(fake_encoder.calls) == 1
 
 
+@pytest.mark.parametrize("quality", [None, "mobile-aac"])
+async def test_library_aac_declares_mp4_on_safari_range_without_system_mime_table(env, fake_encoder, monkeypatch, quality):
+    monkeypatch.setattr("starlette.responses.guess_type", lambda _: (None, None))
+    audio = b"\x00\x00\x00\x1cftypM4A " + AUDIO
+    await song(env, "song.m4a", "safari-library", audio)
+    params = {"ref": "nd:safari-library"}
+    if quality:
+        params["q"] = quality
+    r = await env["client"].get("/api/listen/stream", params=params, headers={"Range": "bytes=0-1"})
+    assert r.status_code == 206
+    assert r.headers["content-type"] == "audio/mp4"
+    assert r.headers["content-range"] == f"bytes 0-1/{len(audio)}"
+    assert r.content == audio[:2]
+    assert not fake_encoder.calls
+
+
 async def test_heavy_song_is_served_as_an_opus_copy_with_size_and_range(env, fake_encoder):
     c = env["client"]
     await song(env, "heavy.mp3", "nd1")

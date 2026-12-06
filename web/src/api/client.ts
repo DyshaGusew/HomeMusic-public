@@ -31,6 +31,7 @@ import type {
   LibTrackOut,
   ListenOut,
   LoginIn,
+  LyricsOut,
   MeOut,
   MixOut,
   MixSettingsIn,
@@ -308,6 +309,8 @@ export const api = {
 
   // listening before download: picks the file (may take seconds), `stream_url` plays it
   /** `ahead`: the track plays next — the Hub also downloads its file now, so the switch to it starts at once. */
+  lyrics: (track: { ref: string; nd_song_id?: string | null; artist: string; title: string; album?: string; duration?: number }, signal?: AbortSignal) =>
+    cachedGet<LyricsOut | null>(withQuery('/api/listen/lyrics', track), signal),
   listen: (ref: string, signal?: AbortSignal, ahead = false, q?: 'mobile-aac') =>
     request<ListenOut>('GET', withQuery('/api/listen', ahead ? { ref, ahead: 1, wait: 1, q } : { ref }), { signal }),
   // the catalog tracks on screen, top first: the Hub picks their files in the background (replaces the last list)
@@ -402,6 +405,8 @@ export const api = {
   // the Navidrome library (a browser shows it; the app has it natively)
   ndHome: (signal?: AbortSignal) => request<NdHomeOut>('GET', pagePaths.home, { signal }),
   ndLiked: (signal?: AbortSignal) => request<NdLikedOut>('GET', '/api/nd/liked', { signal }),
+  artistLiked: (name: string, ids: { artist_ref?: string; nd_artist_id?: string }, signal?: AbortSignal) =>
+    request<NdLikedOut>('GET', withQuery('/api/nd/liked', { artist_name: name, ...ids }), { signal }),
   ndArtists: (signal?: AbortSignal) => cachedGet<NdArtistOut[]>('/api/nd/artists', signal),
   ndArtist: (id: string, signal?: AbortSignal) => request<NdArtistPageOut>('GET', `/api/nd/artists/${enc(id)}`, { signal }),
   ndAlbum: (id: string, signal?: AbortSignal) => request<NdAlbumOut>('GET', `/api/nd/albums/${enc(id)}`, { signal }),
