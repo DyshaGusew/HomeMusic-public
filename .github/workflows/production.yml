@@ -1,0 +1,130 @@
+name: Production
+
+on:
+  pull_request:
+    branches: [prod]
+  push:
+    branches: [prod]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Test Hub, Embedder and web
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22.20.0'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install test tools
+        run: |
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          python -m pip install uv==0.13.7
+      - name: Test Hub
+        working-directory: hub
+        run: uv run --locked pytest -q -n 2
+      - name: Test release scripts
+        run: uv run --project hub --locked pytest -q scripts/tests
+      - name: Test Embedder
+        working-directory: embedder
+        run: uv run --locked pytest -q
+      - name: Build the web app
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+  deploy:
+    name: Deploy to the VPS
+    if: github.ref == 'refs/heads/prod' && github.event_name != 'pull_request'
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: production
+    concurrency:
+      group: homemusic-production
+      cancel-in-progress: false
+    steps:
+      - name: Update and check the production stack
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          DEPLOY_PORT: ${{ vars.DEPLOY_PORT || '22' }}
+        run: |
+          set -Eeuo pipefail
+          : "${DEPLOY_HOST:?Set DEPLOY_HOST in the production environment}"
+          : "${DEPLOY_USER:?Set DEPLOY_USER in the production environment}"
+          : "${DEPLOY_SSH_KEY:?Set DEPLOY_SSH_KEY in the production environment}"
+          : "${DEPLOY_KNOWN_HOSTS:?Set DEPLOY_KNOWN_HOSTS in the production environment}"
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+
+          umask 077
+          ssh_dir=$(mktemp -d)
+          trap 'rm -rf -- "$ssh_dir"' EXIT
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$ssh_dir/key"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          ssh -F /dev/null -i "$ssh_dir/key" -p "$DEPLOY_PORT" -l "$DEPLOY_USER" \
+            -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+            -o "UserKnownHostsFile=$ssh_dir/known_hosts" -o ConnectTimeout=15 \
+            -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+            -- "$DEPLOY_HOST" "bash -s -- $GITHUB_SHA" <<'REMOTE'
+          set -Eeuo pipefail
+          commit=$1
+          cd /srv/homemusic-app
+          # Also protects against another runner or an operator deploying with this lock.
+          exec 9>"$(git rev-parse --git-path homemusic-deploy.lock)"
+          flock -w 900 9
+          git fetch --no-tags origin refs/heads/prod
+          if [[ "$(git rev-parse FETCH_HEAD)" != "$commit" ]]; then
+            printf 'Deployment skipped. The head of prod has moved past %s.\n' "$commit"
+            exit 0
+          fi
+          if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
+            printf 'Deployment blocked by tracked changes in /srv/homemusic-app.\n' >&2
+            exit 1
+          fi
+          [[ -r .env && -r config.yaml ]]
+          git switch --no-overwrite-ignore --detach "$commit"
+
+          compose=(docker compose -f docker-compose.prod.yml)
+          trap '"${compose[@]}" ps -a >&2 || true' ERR
+          "${compose[@]}" config --quiet
+          "${compose[@]}" build
+          "${compose[@]}" up -d --force-recreate --wait --wait-timeout 240
+
+          python3 - <<'PY'
+          import json
+          import time
+          from urllib.request import urlopen
+
+          for _ in range(15):
+              try:
+                  with urlopen("http://127.0.0.1:8080/healthz", timeout=4) as response:
+                      health = json.load(response)
+                  if health.get("ok") and health.get("navidrome") and health.get("web_build"):
+                      print("Hub, Navidrome and the web build are ready.")
+                      break
+              except (OSError, ValueError):
+                  pass
+              time.sleep(4)
+          else:
+              raise SystemExit("Hub health check failed: expected a healthy Hub, Navidrome and a web build")
+          PY
+          "${compose[@]}" ps
+          REMOTE

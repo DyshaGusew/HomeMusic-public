@@ -136,11 +136,43 @@ docker compose -f docker-compose.prod.yml exec embedder python -c "import urllib
 
 ## Updates and backups
 
+### Deploy from GitHub Actions
+
+The [Production workflow](../.github/workflows/production.yml) tests pull requests targeting `prod`. Merging
+`master` into `prod` triggers deployment after a fresh test run on the resulting commit. The VPS must already be
+set up using this guide.
+
+Create a `production` environment under **Settings → Environments** in the GitHub repository. Add these environment secrets:
+
+| Secret | Value |
+| --- | --- |
+| `DEPLOY_HOST` | SSH hostname or IP of the VPS |
+| `DEPLOY_USER` | SSH account with access to `/srv/homemusic-app`, its configuration files, and Docker |
+| `DEPLOY_SSH_KEY` | Private key for a dedicated CI SSH keypair, with its public key in the account's `authorized_keys` |
+| `DEPLOY_KNOWN_HOSTS` | The VPS host key line from a trusted `known_hosts` entry or verified against the server's host key |
+
+For a nonstandard SSH port, add the environment variable `DEPLOY_PORT` in GitHub and use a `[hostname]:port`
+entry in `DEPLOY_KNOWN_HOSTS`. The VPS checkout's `origin` must point to this fork and be readable by the SSH account.
+The VPS SSH port must be reachable from the GitHub-hosted runner. If using a non-root account, give it access to
+the existing checkout and configuration before enabling the workflow.
+
+The workflow builds images before recreating the containers, using the existing `.env`, `config.yaml`, music
+directory and Docker volumes. The containers may be briefly unavailable while they are recreated. For the result
+and readiness checks, open **Actions → Production → Deploy to the VPS**. To retry the current `prod` commit,
+rerun the workflow or use **Run workflow** and select `prod` once the workflow is also present on the default branch.
+
+### Manual update
+
 ```bash
 cd /srv/homemusic-app
-git pull
-docker compose -f docker-compose.prod.yml up -d --build
-docker image prune -f
+(
+  set -e
+  flock -w 900 9
+  git fetch origin refs/heads/prod
+  git switch --no-overwrite-ignore --detach FETCH_HEAD
+  docker compose -f docker-compose.prod.yml build
+  docker compose -f docker-compose.prod.yml up -d --force-recreate --wait --wait-timeout 240
+) 9>"$(git rev-parse --git-path homemusic-deploy.lock)"
 ```
 
 Back up both the bind-mounted music data and Docker volumes. The Navidrome and Hub local backups are not protection against VPS disk loss. Store copies on another server or object storage. Never commit `.env`, music, cookies, or API keys.
