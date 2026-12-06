@@ -2,6 +2,71 @@
 
 This guide runs HomeMusic on one Linux server. The Windows/WSL2 reverse-SSH topology remains documented in the main README; this deployment does not use `gateway/tunnel` and does not require a home PC.
 
+## Manual setup on a small VPS
+
+Use [`docker-compose.lite.yml`](../docker-compose.lite.yml) with the production file if Docker is already installed
+and TCP 443 is occupied. This starts Hub, Navidrome, the YouTube token helper and Caddy. The browser player,
+Yandex Music imports, search, uploads and file management work with this stack. Audio similarity from Embedder
+is disabled. Caddy uses TCP 80 for certificates and TCP 8443 for HTTPS.
+
+Create public DNS A records for the Hub and Navidrome hostnames pointing at the VPS. Make TCP 80 and 8443
+reachable through the provider firewall. From the repository on your computer, copy the source over SSH:
+
+```bash
+ssh dysha@germany-serv 'mkdir -p "$HOME/homemusic-app"'
+tar --exclude=node_modules --exclude=.venv --exclude=__pycache__ --exclude=.env \
+  --exclude=hub/data --exclude=hub/app/static --exclude=web/dist -czf - \
+  .dockerignore .env.lite.example .env.vps.example config.example.yaml docker-compose.prod.yml \
+  docker-compose.lite.yml Caddyfile.lite hub web navidrome \
+  | ssh dysha@germany-serv 'tar -xzf - -C "$HOME/homemusic-app"'
+```
+
+On the VPS, use Compose 2.24.4 or later and prepare the configuration:
+
+```bash
+cd ~/homemusic-app
+sudo docker compose version
+sudo install -d -m 0755 /srv/homemusic/{library,staging,.trash,.backups/navidrome}
+umask 077
+test -e .env || cp .env.lite.example .env
+test -e config.yaml || cp config.example.yaml config.yaml
+nano .env
+```
+
+Set the two `CADDY_*_HOST` values to your DNS hostnames and the two `PUBLIC_*_URL` values to the corresponding
+`https://hostname:8443` URLs. Replace the three `CHANGE_ME_…` values. Generate separate values for
+`NAVIDROME_ADMIN_PASSWORD` and `ND_PASSWORDENCRYPTIONKEY` with `openssl rand -hex 32`. Generate
+`HUB_SECRET_KEY` with:
+
+```bash
+python3 -c 'import base64,secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())'
+```
+
+Keep `DOWNLOAD_AS_AAC=true` for compact music storage. On a one-core VPS, set `jobs.workers: 2` in
+`config.yaml` so an import leaves a worker available for interactive jobs. Define a shortcut for the current
+shell, validate the configuration and start Navidrome on loopback:
+
+```bash
+hmc() { sudo docker compose -f docker-compose.prod.yml -f docker-compose.lite.yml "$@"; }
+hmc config --quiet
+hmc up -d --no-build navidrome
+```
+
+From your computer, keep `ssh -NL 14533:127.0.0.1:4533 dysha@germany-serv` running in a separate terminal.
+Open `http://127.0.0.1:14533` and create the Navidrome administrator using the username and password in `.env`.
+Then build and start the compact stack on the VPS:
+
+```bash
+hmc --parallel 1 build hub
+hmc up -d --no-build --wait --wait-timeout 240
+hmc ps
+curl -fsS http://127.0.0.1:8080/healthz
+```
+
+Open the configured `PUBLIC_HUB_URL` and sign in with the Navidrome credentials. For HTTPS diagnostics,
+run `hmc logs --tail=50 caddy`. To update manually, copy the source again and repeat the build and up commands.
+The server's `.env`, configured `config.yaml`, music directory and Docker volumes persist across updates.
+
 ## Requirements
 
 - Ubuntu 24.04 LTS

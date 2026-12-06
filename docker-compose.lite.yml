@@ -1,0 +1,41 @@
+# Use together with docker-compose.prod.yml on a small VPS.
+services:
+  hub:
+    build:
+      args:
+        NODE_OPTIONS: --max-old-space-size=768
+        UV_CONCURRENT_INSTALLS: "1"
+    depends_on: !override
+      navidrome:
+        condition: service_started
+      youtube-pot:
+        condition: service_healthy
+    environment:
+      EMBEDDER_URL: ""
+
+  embedder:
+    profiles: [audio-analysis]
+
+  caddy:
+    image: caddy:2.11.9-alpine
+    container_name: homemusic_caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "8443:8443"
+    environment:
+      CADDY_HUB_HOST: ${CADDY_HUB_HOST:?set CADDY_HUB_HOST in .env}
+      CADDY_MUSIC_HOST: ${CADDY_MUSIC_HOST:?set CADDY_MUSIC_HOST in .env}
+    volumes:
+      - ./Caddyfile.lite:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    logging:
+      driver: local
+      options:
+        max-size: "5m"
+        max-file: "3"
+
+volumes:
+  caddy-data:
+  caddy-config:

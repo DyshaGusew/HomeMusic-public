@@ -1,0 +1,25 @@
+{
+	https_port 8443
+}
+
+(tls_on_port_8443) {
+	tls {
+		issuer acme {
+			disable_tlsalpn_challenge
+		}
+	}
+}
+
+https://{$CADDY_HUB_HOST}:8443 {
+	import tls_on_port_8443
+	encode zstd gzip
+	reverse_proxy hub:8080 {
+		flush_interval -1
+	}
+}
+
+https://{$CADDY_MUSIC_HOST}:8443 {
+	import tls_on_port_8443
+	encode zstd gzip
+	reverse_proxy navidrome:4533
+}

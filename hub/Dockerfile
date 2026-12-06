@@ -6,6 +6,7 @@ WORKDIR /src/web
 COPY web/package.json web/package-lock.json* ./
 RUN npm ci --no-audit --no-fund || npm install --no-audit --no-fund
 COPY web/ ./
+ARG NODE_OPTIONS
 RUN npm run build
 
 # --- Deno (JS runtime yt-dlp needs for YouTube) --------------------------------------------
@@ -20,6 +21,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certi
     && rm -rf /var/lib/apt/lists/*
 COPY --from=deno /deno /usr/local/bin/deno
 COPY --from=ghcr.io/astral-sh/uv:0.9.5 /uv /usr/local/bin/uv
+ARG UV_CONCURRENT_INSTALLS
 WORKDIR /app
 COPY hub/pyproject.toml hub/uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project
