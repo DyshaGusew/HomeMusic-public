@@ -13,15 +13,31 @@ Create public DNS A records for the Hub and Navidrome hostnames pointing at the 
 reachable through the provider firewall. From the repository on your computer, copy the source over SSH:
 
 ```bash
-ssh dysha@germany-serv 'mkdir -p "$HOME/homemusic-app"'
+SSH_TARGET=dysha@VPS_IP
+/usr/bin/ssh -F "$HOME/.ssh/config" -T "$SSH_TARGET" 'mkdir -p "$HOME/homemusic-app"'
 tar --exclude=node_modules --exclude=.venv --exclude=__pycache__ --exclude=.env \
   --exclude=hub/data --exclude=hub/app/static --exclude=web/dist -czf - \
   .dockerignore .env.lite.example .env.vps.example config.example.yaml docker-compose.prod.yml \
   docker-compose.lite.yml Caddyfile.lite hub web navidrome \
-  | ssh dysha@germany-serv 'tar -xzf - -C "$HOME/homemusic-app"'
+  | /usr/bin/ssh -F "$HOME/.ssh/config" -T "$SSH_TARGET" 'tar -xzf - -C "$HOME/homemusic-app"'
 ```
 
+Replace `VPS_IP` with the public address used for your working SSH connection. If that connection requires
+a specific identity file, use its `-i` option for these commands and for the tunnel below.
+
 On the VPS, use Compose 2.24.4 or later and prepare the configuration:
+
+If `sudo docker compose version` fails on an x86-64 VPS with Docker already running, install just the Compose
+CLI plugin. This can be done while the existing containers are running:
+
+```bash
+compose_bin=$(mktemp)
+curl -fL https://github.com/docker/compose/releases/download/v2.40.3/docker-compose-linux-x86_64 -o "$compose_bin" &&
+  printf '%s  %s\n' dba9d98e1ba5bfe11d88c99b9bd32fc4a0624a30fafe68eea34d61a3e42fd372 "$compose_bin" |
+  sha256sum -c - &&
+  sudo install -D -m 755 "$compose_bin" /usr/local/lib/docker/cli-plugins/docker-compose
+sudo docker compose version
+```
 
 ```bash
 cd ~/homemusic-app
@@ -52,7 +68,8 @@ hmc config --quiet
 hmc up -d --no-build navidrome
 ```
 
-From your computer, keep `ssh -NL 14533:127.0.0.1:4533 dysha@germany-serv` running in a separate terminal.
+From your computer, keep `/usr/bin/ssh -F "$HOME/.ssh/config" -NL 14533:127.0.0.1:4533 dysha@VPS_IP` running
+in a separate terminal.
 Open `http://127.0.0.1:14533` and create the Navidrome administrator using the username and password in `.env`.
 Then build and start the compact stack on the VPS:
 

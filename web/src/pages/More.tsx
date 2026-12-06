@@ -85,7 +85,7 @@ export function MorePage() {
 
       <ul className="mx-4 overflow-hidden rounded-xl bg-surface">
         {STANDALONE && (
-          <Item icon="download" title="Экономия трафика" sub="Облегчённый звук и предзагрузка одного следующего трека"
+          <Item icon="download" title="Экономия трафика" sub="Облегчённый звук и предзагрузка до пяти следующих треков"
             onClick={() => {
               setSaveData(!saveTraffic);
               setSaveTraffic(!saveTraffic);

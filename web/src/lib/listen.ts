@@ -444,11 +444,10 @@ function prefetchNext() {
     stopPrefetch();
     return;
   }
-  const count = saveData ? 1 : PREFETCH_TRACKS;
   const quality = saveData ? 'mobile-aac' : undefined;
-  const upcoming = state.queue.slice(state.index + 1, state.index + 1 + count);
-  if (state.repeat === 'all' && !onWave() && upcoming.length < count) {
-    upcoming.push(...state.queue.slice(0, Math.min(state.index, count - upcoming.length)));
+  const upcoming = state.queue.slice(state.index + 1, state.index + 1 + PREFETCH_TRACKS);
+  if (state.repeat === 'all' && !onWave() && upcoming.length < PREFETCH_TRACKS) {
+    upcoming.push(...state.queue.slice(0, Math.min(state.index, PREFETCH_TRACKS - upcoming.length)));
   }
   const refs = [...new Set(upcoming.map((track) => track.ref))]
     .filter((ref) => ref !== state.track?.ref && (STANDALONE || !ref.startsWith('nd:')));
