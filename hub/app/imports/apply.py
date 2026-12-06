@@ -448,5 +448,5 @@ async def unlike_refs(s: AsyncSession, user_id: int, refs: list[str]) -> None:
                 dl.status = "cancelled"
             elif dl is not None:
                 dl.query_json = {k: v for k, v in (dl.query_json or {}).items() if k != "star"}
-        it.status = "skipped"
+        it.status, it.raw_json = "skipped", {**(it.raw_json or {}), "unliked": True}
     await s.flush()

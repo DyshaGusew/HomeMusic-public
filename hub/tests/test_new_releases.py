@@ -9,7 +9,7 @@ from app import db, listen, new_releases
 from app.auth import current_user
 from app.catalog.models import CatalogAlbum, CatalogArtist, CatalogTrack
 from app.config import get_settings
-from app.models import User
+from app.models import Import, ImportCollection, ImportItem, Track, User, utcnow
 from app.services import svc
 
 
@@ -28,14 +28,14 @@ async def test_new_releases_uses_top_twenty_and_omits_old_and_future(hub_env, mo
         async def get_artist(self, id_):
             return CatalogArtist(ref=f"dz:{id_}", id=id_, source="dz", name=f"Artist {id_}")
 
-        async def recent_artist_releases(self, id_):
-            looked_up.append(id_)
+        async def recent_artist_releases(self, id_, *, fresh=False):
+            looked_up.append((id_, fresh))
             return [album(id_, today), album("old", today - timedelta(days=30)), album("future", today + timedelta(days=1))]
 
-        async def editorial_releases(self):
+        async def editorial_releases(self, *, fresh=False):
             return [album("999", None)] if editorial else []
 
-        async def chart_tracks(self, *, limit):
+        async def chart_tracks(self, *, limit, fresh=False):
             assert limit == 25
             return [CatalogTrack(ref="dz:1234", id="1234", source="dz", artist="Artist",
                                  title="New track", album_ref="dz:999")]
@@ -72,10 +72,63 @@ async def test_new_releases_uses_top_twenty_and_omits_old_and_future(hub_env, mo
             data = response.json()
             expected = [str(i) for i in (23, 2, 24, *range(22, 5, -1))]
             assert [a["id"] for a in data["favorite_artists"]] == expected
+            assert data["favorite_track_counts"]["dz:23"] == 2
+            assert data["favorite_track_counts"]["dz:2"] == 1
             assert {a["id"] for a in data["favorite_releases"]} == set(expected)
             assert [t["ref"] for t in data["new_tracks"]] == ["dz:1234"]
             assert (await c.get("/api/catalog/new-releases")).json() == data
             assert len(looked_up) == 20
+            refreshed = await c.post("/api/catalog/new-releases/refresh")
+            assert refreshed.status_code == 200
+            assert refreshed.json()["checked_at"] >= data["checked_at"]
+            assert sum(fresh for _, fresh in looked_up) == 20
+            assert (await c.post("/api/catalog/new-releases/refresh")).json() == refreshed.json()
+            assert len(looked_up) == 40
+    finally:
+        await db.dispose()
+
+
+async def test_artist_ranking_includes_imported_navidrome_likes_without_catalog_match(hub_env, monkeypatch):
+    from app.api import medialib
+
+    async def navidrome(*_):
+        return {"song": [
+            {"id": "song-a", "title": "Песня A", "artist": "Местная группа", "artistId": "local-band"},
+            {"id": "song-b", "artist": "Другой артист", "artistId": "other-band"},
+            {"id": "song-c", "artist": "Местная группа", "artistId": "local-band"},
+        ]}
+
+    monkeypatch.setattr(medialib, "nd_call", navidrome)
+    monkeypatch.setattr(svc, "deezer", None)
+    db.init_engine()
+    try:
+        async with db.session_scope() as s:
+            user = User(nd_username="imported", nd_password_enc="unused")
+            s.add(user)
+            await s.flush()
+            user_id = user.id
+            imported = Import(user_id=user_id, source="yandex", method="token", status="done", started_at=utcnow())
+            s.add(imported)
+            await s.flush()
+            collection = ImportCollection(import_id=imported.id, kind="likes", external_id="likes", title="Мне нравится")
+            s.add(collection)
+            await s.flush()
+            for i in range(3):
+                s.add(ImportItem(import_id=imported.id, collection_id=collection.id, external_id=str(i),
+                                 status="not_found", raw_json={"artist": "Любимые из Яндекса", "title": f"Трек {i}"}))
+            s.add(ImportItem(import_id=imported.id, collection_id=collection.id, external_id="duplicate",
+                             status="done", raw_json={"artist": "Местная группа", "title": "Песня A"}))
+            s.add(ImportItem(import_id=imported.id, collection_id=collection.id, external_id="skipped",
+                             status="skipped", raw_json={"artist": "Скрытый артист", "title": "Пропущено"}))
+            s.add(Track(uid="fixture-local-track", path="local.mp3", artist="Добавленный артист",
+                        title="Локальный трек", fingerprint="local", added_by=user_id))
+        artists, albums, counts, _ = await new_releases.personal_releases(user_id)
+        assert [a.name for a in artists] == [
+            "Любимые из Яндекса", "Местная группа", "Другой артист", "Добавленный артист",
+        ]
+        assert [a.ref for a in artists[1:3]] == ["nd:local-band", "nd:other-band"]
+        assert [counts[a.ref] for a in artists] == [3, 2, 1, 0]
+        assert albums == []
     finally:
         await db.dispose()
 
@@ -85,7 +138,7 @@ async def test_nightly_warms_across_accounts_with_shared_budget(hub_env, monkeyp
         return CatalogTrack(ref=f"dz:{i}", id=str(i), source="dz", title=f"Track {i}", artist="Artist")
 
     async def personal(user_id):
-        return [], [user_id]
+        return [], [user_id], {}, utcnow()
 
     async def tracks(ids, limit):
         return [track(ids[0] * 100 + i) for i in range(limit)]

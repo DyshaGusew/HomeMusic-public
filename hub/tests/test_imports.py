@@ -606,6 +606,8 @@ async def test_unliking_a_waiting_track(env):
     r = await c.post("/api/star", json={"refs": ["dz:100"], "unstar": True})
     assert r.status_code == 200, r.text
     assert (await c.get("/api/starred")).json()["refs"] == []
+    [row] = await items(c, imp, status="skipped", collection_id=imp["collections"][0]["id"])
+    assert row["skipped_reason"] == "unliked"
 
 
 async def test_sign_in_by_code(env):
@@ -740,6 +742,8 @@ async def test_dislikes_of_the_service_become_the_users_dislikes(env):
     assert sorted(rows) == ["Город золотой", "Группа крови"]
     assert (rows["Группа крови"]["ref"], rows["Группа крови"]["source"]) == ("dz:100", "yandex_import")
     assert (rows["Город золотой"]["nd_song_id"], rows["Город золотой"]["source"]) == ("ndA", "yandex_import")
+    statuses = {row["title"]: row["skipped_reason"] for row in await items(c, imp)}
+    assert statuses == {"Группа крови": "dislike", "Город золотой": "dislike", "Нет такого": "dislike_not_found"}
     assert await jobs("download_item") == [] and state["stars"] == []  # still never downloaded nor ♥
 
 

@@ -172,11 +172,22 @@ async def import_out(s: AsyncSession, imp: Import) -> ImportOut:
 def item_out(it: ImportItem, kind: str, nd_song_id: str | None = None, dl: DownloadItem | None = None,
              match_reason: str | None = None) -> ImportItemOut:
     raw = it.raw_json or {}
+    skipped_reason = None
+    if it.status == "skipped":
+        if raw.get("removed"):
+            skipped_reason = "removed"
+        elif raw.get("unliked"):
+            skipped_reason = "unliked"
+        elif kind == "dislikes":
+            skipped_reason = ("dislike" if it.match != "not_found" and (it.ref or nd_song_id)
+                              else "dislike_not_found")
+        else:
+            skipped_reason = "manual"
     return ImportItemOut(
         id=it.id, collection_id=it.collection_id, position=it.position, kind=ITEM_KIND.get(kind, "track"),
         artist=raw.get("artist") or raw.get("name") or "", title=raw.get("title") or raw.get("name") or "",
         album=raw.get("album"), duration_s=raw.get("duration_s"), cover_url=raw.get("cover_url"), ref=it.ref,
-        match=it.match, score=it.score, match_reason=match_reason, status=it.status,
+        match=it.match, score=it.score, match_reason=match_reason, status=it.status, skipped_reason=skipped_reason,
         nd_song_id=nd_song_id, download_item_id=it.download_item_id,
         download_status=dl.status if dl else None, error=dl.error if dl else None,
     )

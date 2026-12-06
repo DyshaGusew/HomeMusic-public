@@ -1,7 +1,9 @@
 import { useState, type ReactNode } from 'react';
 import type { AlbumOut, CatalogArtist } from '../api/types';
 import { ArtistBubble, ReleaseCard } from './catalog';
-import { Button, SectionTitle } from './ui';
+import { Button, Cover, SectionTitle } from './ui';
+import { enc, Link } from '../lib/router';
+import { tracksWord } from '../lib/format';
 
 export function NewReleaseRow({ albums, title = 'Новинки', showArtist = false }: {
   albums: AlbumOut[];
@@ -11,8 +13,21 @@ export function NewReleaseRow({ albums, title = 'Новинки', showArtist = f
   return <PreviewRow title={title} items={albums} card={(album) => <ReleaseCard album={album} showArtist={showArtist} />} />;
 }
 
-export function FavoriteArtistRow({ artists }: { artists: CatalogArtist[] }) {
-  return <PreviewRow title="Любимые исполнители" items={artists} card={(artist) => <ArtistBubble artist={artist} />} />;
+export function FavoriteArtistRow({ artists, counts }: { artists: CatalogArtist[]; counts: Record<string, number> }) {
+  return <PreviewRow title="Любимые исполнители" items={artists} card={(artist) => (
+    <div className="w-28">
+    {artist.source === 'nd' ? (
+      <Link to={artist.ref.startsWith('nd:') ? `/lib/artist/${enc(artist.id)}` : `/search?q=${enc(artist.name)}`}
+        className="flex w-28 flex-col items-center gap-2 text-center">
+        <Cover size={104} round icon="user" />
+        <span className="line-clamp-2 text-sm leading-tight">{artist.name}</span>
+      </Link>
+    ) : <ArtistBubble artist={artist} />}
+      <p className="mt-1 text-center text-xs text-muted">
+        {tracksWord(counts[artist.ref] ?? 0)} в понравившихся
+      </p>
+    </div>
+  )} />;
 }
 
 function PreviewRow<T extends { ref: string }>({ items, title, card }: {

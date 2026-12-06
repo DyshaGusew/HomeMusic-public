@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { api } from '../api/client';
+import { api, withQuery } from '../api/client';
 import type { ImportCollectionOut, ImportItemOut, ImportMode, ImportOut } from '../api/types';
 import { Icon, type IconName } from '../components/Icon';
 import { ListenButton } from '../components/catalog';
@@ -10,7 +10,7 @@ import { fmtDuration, fmtSize, fmtWhen, parseTime, plural, tracksWord } from '..
 import { useAsync, useInterval } from '../lib/hooks';
 import { listen, type ListenTrack } from '../lib/listen';
 import { TrackMenuButton } from '../components/TrackMenu';
-import { canPlay, canPlayAll, playList, playMixed } from '../lib/player';
+import { canPlay, canPlayAll, playList, playMixed, playSongs } from '../lib/player';
 import { Link, navigate } from '../lib/router';
 import { copyText } from '../lib/share';
 import { attempt, confirmDialog, toast } from '../lib/ui';
@@ -503,13 +503,22 @@ const MATCH_LABEL: Record<string, [string, string]> = {
 };
 
 function rowState(it: ImportItemOut): string {
+  if (it.status === 'skipped') {
+    switch (it.skipped_reason) {
+      case 'dislike': return 'Импортирован дизлайк';
+      case 'dislike_not_found': return 'Трек для дизлайка не найден';
+      case 'removed': return 'Убран из исходного списка';
+      case 'unliked': return 'Убрана отметка «Нравится»';
+      default: return 'Пропущен при переносе';
+    }
+  }
+  if (it.download_status === 'needs_review' || (it.kind === 'track' && it.status === 'not_found')) return 'Нужно выбрать файл';
   if (it.status === 'done' && it.nd_song_id) return 'в библиотеке';
   if (it.status === 'waiting') return it.kind === 'track' ? 'скачается после прослушивания' : 'в каталоге';
   if (it.status === 'queued' && it.download_status === 'importing') return it.error || 'ждём сканирования Navidrome';
-  if (it.status === 'queued') return it.download_status === 'needs_review' ? 'выберите файл' : 'качается';
+  if (it.status === 'queued') return 'качается';
   if (it.status === 'failed') return it.error || 'не скачалось';
   if (it.status === 'pending') return 'сопоставляем…';
-  if (it.status === 'skipped') return 'пропущено';
   return '';
 }
 
@@ -539,6 +548,10 @@ export function ImportItemsPage({ id, collectionId, match, status }: { id: numbe
     }
   };
   const pick = async (it: ImportItemOut) => {
+    if (it.download_status === 'needs_review' && it.download_item_id) {
+      navigate(`/downloads/${it.download_item_id}`);
+      return;
+    }
     setBusyId(it.id);
     const r = await attempt(() => api.importPick(it.id));
     setBusyId(null);
@@ -602,7 +615,18 @@ function ItemRow({ n, it, busy, onPlay, onPick, onReview }: { n: number; it: Imp
   const [label, tone] = MATCH_LABEL[it.match ?? ''] ?? ['', ''];
   const state = rowState(it);
   const canReview = it.kind === 'track' && (it.match === 'probable' || it.match === 'confirmed') && it.status !== 'skipped';
-  const needsPick = it.kind === 'track' && ['not_found', 'failed'].includes(it.status);
+  const needsPick = it.kind === 'track' && it.status !== 'skipped' &&
+    (['not_found', 'failed'].includes(it.status) || it.download_status === 'needs_review');
+  const canFind = it.kind === 'track' && it.skipped_reason !== 'dislike' && it.skipped_reason !== 'dislike_not_found' &&
+    (it.status === 'skipped' || needsPick);
+  const findAndPlay = () => {
+    if (it.nd_song_id) {
+      if (canPlay()) playSongs([it.nd_song_id]);
+      else listen(listenItem(it));
+      return;
+    }
+    navigate(withQuery('/search', { q: [it.artist, it.title].filter(Boolean).join(' ') }));
+  };
   const href = it.kind === 'album' && it.ref ? `/album/${encodeURIComponent(it.ref)}` : it.kind === 'artist' && it.ref ? `/artist/${encodeURIComponent(it.ref)}` : it.download_item_id ? `/downloads/${it.download_item_id}` : null;
   const inner = (
     <>
@@ -611,9 +635,9 @@ function ItemRow({ n, it, busy, onPlay, onPick, onReview }: { n: number; it: Imp
       <span className="min-w-0 flex-1">
         <span className="block truncate text-[15px]">{it.title}</span>
         <span className="block truncate text-[13px] text-muted">{it.kind === 'artist' ? 'Исполнитель' : [it.artist, it.album].filter(Boolean).join(' · ')}</span>
-        <span className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs">
-          {label && <span className={cx('shrink-0 font-medium', tone)}>{label}</span>}
-          {state && <span className="truncate text-dim">{state}</span>}
+        <span className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1.5 text-xs">
+          {label && it.status !== 'skipped' && <span className={cx('shrink-0 font-medium', tone)}>{label}</span>}
+          {state && <span className="text-dim">{state}</span>}
         </span>
       </span>
     </>
@@ -646,6 +670,11 @@ function ItemRow({ n, it, busy, onPlay, onPick, onReview }: { n: number; it: Imp
         )
       ) : null}
       </div>
+      {canFind && (
+        <div className="pl-9 pt-1.5">
+          <Button small variant="ghost" icon="search" onClick={findAndPlay}>Найти и послушать</Button>
+        </div>
+      )}
       {canReview && (
         <div className="space-y-2 pb-1 pl-9 pr-3 pt-2">
           <p className="text-xs text-muted">
@@ -654,7 +683,7 @@ function ItemRow({ n, it, busy, onPlay, onPick, onReview }: { n: number; it: Imp
               : 'Причина для этого импорта не сохранилась.')}
           </p>
           <div className="flex flex-wrap gap-2">
-            {it.status !== 'queued' && (
+            {(it.status !== 'queued' || it.download_status === 'needs_review') && (
               <Button small icon="refresh" disabled={busy} onClick={onPick}>
                 {it.nd_song_id ? 'Заменить' : 'Выбрать файл'}
               </Button>

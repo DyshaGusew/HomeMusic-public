@@ -272,6 +272,7 @@ export const api = {
     cachedGet<AlbumOut>(`/api/catalog/album/${enc(ref)}`, signal, fresh),
   newReleases: (signal?: AbortSignal) =>
     request<NewReleasesOut>('GET', '/api/catalog/new-releases', { signal }),
+  refreshNewReleases: () => request<NewReleasesOut>('POST', '/api/catalog/new-releases/refresh'),
   artistReleases: (name: string, signal?: AbortSignal) =>
     request<AlbumOut[]>('GET', withQuery('/api/catalog/new-releases/artist', { name }), { signal }),
 

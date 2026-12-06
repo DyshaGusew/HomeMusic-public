@@ -75,8 +75,20 @@ async def artist(ref: str, user: User = Depends(current_user), s: AsyncSession =
 
 @router.get("/new-releases", response_model=NewReleasesOut)
 async def new_releases(user: User = Depends(current_user), s: AsyncSession = Depends(get_session, scope="function")):
-    (artists, albums), tracks = await asyncio.gather(personal_releases(user.id), editorial_tracks())
-    return NewReleasesOut(favorite_artists=artists, favorite_releases=await annotate_albums(s, albums, user.id),
+    return await _new_releases(user, s, refresh=False)
+
+
+@router.post("/new-releases/refresh", response_model=NewReleasesOut)
+async def refresh_new_releases(user: User = Depends(current_user),
+                               s: AsyncSession = Depends(get_session, scope="function")):
+    return await _new_releases(user, s, refresh=True)
+
+
+async def _new_releases(user: User, s: AsyncSession, *, refresh: bool) -> NewReleasesOut:
+    (artists, albums, counts, checked_at), tracks = await asyncio.gather(
+        personal_releases(user.id, refresh=refresh), editorial_tracks(refresh=refresh))
+    return NewReleasesOut(favorite_artists=artists, favorite_track_counts=counts, checked_at=checked_at,
+                          favorite_releases=await annotate_albums(s, albums, user.id),
                           new_tracks=await annotate_tracks(s, tracks, user.id))
 
 

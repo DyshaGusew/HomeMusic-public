@@ -210,8 +210,10 @@ export interface ArtistPageOut {
 
 export interface NewReleasesOut {
   favorite_artists: CatalogArtist[];
+  favorite_track_counts: Record<string, number>;
   favorite_releases: AlbumOut[];
   new_tracks: TrackOut[];
+  checked_at: string;
 }
 
 // --- library ----------------------------------------------------------------------------------
@@ -850,6 +852,7 @@ export interface ImportItemOut {
   score?: number | null;
   match_reason?: string | null;
   status: ImportItemStatus | string;
+  skipped_reason?: 'dislike' | 'dislike_not_found' | 'removed' | 'unliked' | 'manual' | null;
   nd_song_id?: string | null;
   download_item_id?: number | null;
   download_status?: string | null;

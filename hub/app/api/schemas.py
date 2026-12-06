@@ -322,8 +322,10 @@ class ArtistPageOut(BaseModel):
 
 class NewReleasesOut(BaseModel):
     favorite_artists: list[CatalogArtist]
+    favorite_track_counts: dict[str, int]
     favorite_releases: list[AlbumOut]
     new_tracks: list[TrackOut]
+    checked_at: datetime
 
 
 class SearchOut(BaseModel):
@@ -756,6 +758,7 @@ class ImportItemOut(BaseModel):
     match_reason: str | None = None
     # pending/waiting/queued/done/failed/not_found/skipped
     status: str
+    skipped_reason: Literal["dislike", "dislike_not_found", "removed", "unliked", "manual"] | None = None
     nd_song_id: str | None = None  # in the library: plays from Navidrome
     download_item_id: int | None = None
     download_status: str | None = None

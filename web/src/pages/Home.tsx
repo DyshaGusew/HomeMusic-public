@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { api } from '../api/client';
 import { ChartsSection } from '../components/Charts';
 import { Icon, type IconName } from '../components/Icon';
@@ -5,12 +6,14 @@ import { FavoriteArtistRow, NewReleaseRow } from '../components/NewReleases';
 import { TrackRow } from '../components/catalog';
 import { WaveCard } from '../components/Wave';
 import { WaveHero } from '../components/WaveHero';
-import { ErrorState, SectionTitle, Spinner } from '../components/ui';
+import { Button, ErrorState, SectionTitle, Spinner } from '../components/ui';
 import { useDesktop } from '../lib/desktop';
 import { useHubEvent } from '../lib/events';
+import { fmtStamp } from '../lib/format';
 import { useAsync } from '../lib/hooks';
 import { Link } from '../lib/router';
 import { useSession } from '../lib/session';
+import { attempt } from '../lib/ui';
 import { AlbumRow, ArtistRow } from './MediaLibrary';
 import { MixCard } from './Mix';
 
@@ -21,6 +24,13 @@ export function HomePage() {
   const { me } = useSession();
   const res = useAsync((s) => api.ndHome(s), []);
   const releases = useAsync((s) => api.newReleases(s), []);
+  const [refreshing, setRefreshing] = useState(false);
+  const refresh = async () => {
+    setRefreshing(true);
+    const updated = await attempt(api.refreshNewReleases);
+    if (updated) releases.setData(updated);
+    setRefreshing(false);
+  };
   useHubEvent('library', () => res.reload(true));
   const d = res.data;
   const desktop = useDesktop();
@@ -47,10 +57,18 @@ export function HomePage() {
         <Shortcut to="/artists" icon="user" title="Исполнители" />
         <Shortcut to="/lib/albums" icon="disc" title="Все альбомы" />
       </div>
+      <div className="flex items-center justify-between gap-2 px-4 pt-4">
+        <span className="text-xs text-muted">
+          {releases.data ? `Проверено ${fmtStamp(releases.data.checked_at)}` : releases.loading ? 'Проверяем новинки…' : ''}
+        </span>
+        <Button small variant="ghost" icon="refresh" busy={refreshing} disabled={releases.loading} onClick={refresh}>
+          Обновить новинки
+        </Button>
+      </div>
       {releases.data && (
         <>
           <NewReleaseRow title="Новинки любимых исполнителей" albums={releases.data.favorite_releases} showArtist />
-          <FavoriteArtistRow artists={releases.data.favorite_artists} />
+          <FavoriteArtistRow artists={releases.data.favorite_artists} counts={releases.data.favorite_track_counts} />
           {releases.data.new_tracks.length > 0 && (
             <section aria-label="Новые треки">
               <SectionTitle>Новые треки</SectionTitle>

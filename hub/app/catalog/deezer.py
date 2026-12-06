@@ -23,7 +23,7 @@ from typing import Any, TypeVar
 import httpx
 from pydantic import BaseModel
 
-from app.catalog.cache import cached
+from app.catalog.cache import cache_set, cached
 from app.catalog.models import (
     ArtistPage,
     CatalogAlbum,
@@ -241,12 +241,18 @@ class DeezerClient:
         return model.model_validate(await cached(key, ttl_s, produce))
 
     async def _cached_list(
-        self, key: str, ttl_s: int, model: type[M], producer: Callable[[], Awaitable[list[M]]]
+        self, key: str, ttl_s: int, model: type[M], producer: Callable[[], Awaitable[list[M]]],
+        *, fresh: bool = False,
     ) -> list[M]:
         async def produce() -> list[dict[str, Any]]:
             return [m.model_dump(mode="json") for m in await producer()]
 
-        return [model.model_validate(x) for x in await cached(key, ttl_s, produce)]
+        if fresh:
+            data = await produce()
+            await cache_set(key, data, ttl_s)
+        else:
+            data = await cached(key, ttl_s, produce)
+        return [model.model_validate(x) for x in data]
 
     # --- search ----------------------------------------------------------------------------------------------
 
@@ -372,14 +378,14 @@ class DeezerClient:
 
         return await self._cached_list(f"dz:playlist_tracks:{id_}:{limit}", 3600, CatalogTrack, produce)
 
-    async def chart_tracks(self, genre_id: int = 0, limit: int = 100) -> list[CatalogTrack]:
+    async def chart_tracks(self, genre_id: int = 0, limit: int = 100, *, fresh: bool = False) -> list[CatalogTrack]:
         """The chart of a genre (0 — all of them); Deezer picks the country by the caller's address."""
 
         async def produce() -> list[CatalogTrack]:
             data = await self._get(f"chart/{genre_id}/tracks", {"limit": limit})
             return [map_track(x) for x in data.get("data") or []]
 
-        return await self._cached_list(f"dz:chart_tracks:{genre_id}:{limit}", 3600, CatalogTrack, produce)
+        return await self._cached_list(f"dz:chart_tracks:{genre_id}:{limit}", 3600, CatalogTrack, produce, fresh=fresh)
 
     async def chart_artists(self, limit: int = 30) -> list[CatalogArtist]:
         """The chart's artists (Deezer picks the country by the caller's address): onboarding of a new user."""
@@ -400,19 +406,19 @@ class DeezerClient:
 
         return await self._cached_list(f"dz:artist_albums:{id_}", self.cfg.ttl_artist_s, CatalogAlbum, produce)
 
-    async def recent_artist_releases(self, id_: str) -> list[CatalogAlbum]:
+    async def recent_artist_releases(self, id_: str, *, fresh: bool = False) -> list[CatalogAlbum]:
         async def produce() -> list[CatalogAlbum]:
             artist, page = await asyncio.gather(self.get_artist(id_), self._get(f"artist/{id_}/albums", {"limit": 20}))
             return dedupe_and_sort([map_album(a, {"id": artist.id, "name": artist.name}) for a in page.get("data") or []])
 
-        return await self._cached_list(f"dz:recent_artist_releases:{id_}", 6 * 3600, CatalogAlbum, produce)
+        return await self._cached_list(f"dz:recent_artist_releases:{id_}", 6 * 3600, CatalogAlbum, produce, fresh=fresh)
 
-    async def editorial_releases(self) -> list[CatalogAlbum]:
+    async def editorial_releases(self, *, fresh: bool = False) -> list[CatalogAlbum]:
         async def produce() -> list[CatalogAlbum]:
             page = await self._get("editorial/0/releases", {"limit": 16})
             return list({a["id"]: map_album(a) for a in page.get("data") or []}.values())
 
-        return await self._cached_list("dz:editorial_releases", 6 * 3600, CatalogAlbum, produce)
+        return await self._cached_list("dz:editorial_releases", 6 * 3600, CatalogAlbum, produce, fresh=fresh)
 
     async def get_artist_page(self, id_: str | int) -> ArtistPage:
         artist, top, albums = await asyncio.gather(
