@@ -309,7 +309,7 @@ export const api = {
 
   // listening before download: picks the file (may take seconds), `stream_url` plays it
   /** `ahead`: the track plays next — the Hub also downloads its file now, so the switch to it starts at once. */
-  lyrics: (track: { ref: string; nd_song_id?: string | null; artist: string; title: string; album?: string; duration?: number }, signal?: AbortSignal) =>
+  lyrics: (track: { ref?: string | null; nd_song_id?: string | null; artist: string; title: string; album?: string; duration?: number }, signal?: AbortSignal) =>
     cachedGet<LyricsOut | null>(withQuery('/api/listen/lyrics', track), signal),
   listen: (ref: string, signal?: AbortSignal, ahead = false, q?: 'mobile-aac') =>
     request<ListenOut>('GET', withQuery('/api/listen', ahead ? { ref, ahead: 1, wait: 1, q } : { ref }), { signal }),

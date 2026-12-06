@@ -18,6 +18,13 @@ import { attempt } from '../lib/ui';
 import { AlbumRow, ArtistRow } from './MediaLibrary';
 import { MixCard } from './Mix';
 
+const snow = [
+  [9, 2, 4.8, -1.1], [21, 3, 4.4, -2.4], [29, 2, 4.7, -0.5],
+  [37, 4, 4.9, -1.8], [46, 2, 4.3, -1.6], [53, 3, 4.8, -2.8],
+  [63, 2, 4.6, -0.8], [69, 3, 4.5, -2.2], [78, 4, 4.9, -1.3],
+  [86, 2, 4.7, -2.1], [92, 3, 4.4, -0.6],
+];
+
 /** «Главная» of the PWA in a plain browser (`STANDALONE`), like the app's: «Микс дня», «Моя волна», shortcuts to
  * the library, «Радиостанции» (a wave by a library artist, liked ones first) and rows of albums Navidrome knows the
  * user plays. Inside the app this is its native home screen. */
@@ -38,14 +45,19 @@ export function HomePage() {
   const newTracks = releases.data?.new_tracks ?? [];
   const desktop = useDesktop();
   const now = new Date();
-  const festive = now.getMonth() === 11 || (now.getMonth() === 0 && now.getDate() <= 10);
-
   return (
     <div className="pb-4">
-      <header className="pt-safe px-4 pb-1 pt-4">
+      <header className="pt-safe relative isolate px-4 pb-1 pt-4">
+        <div className="winter-snow pointer-events-none absolute inset-y-0 right-0 -z-10 w-1/2 overflow-hidden" aria-hidden="true">
+          {snow.map(([left, size, duration, delay]) => (
+            <span key={left} style={{
+              left: `${left}%`, width: size, height: size, animationDuration: `${duration}s`, animationDelay: `${delay}s`,
+            }} />
+          ))}
+        </div>
         <h1 className="text-2xl font-bold">
           {greeting(now)}, {me.username}
-          {festive && <span aria-hidden="true" className="ml-2 align-middle text-base text-accent opacity-60">❄︎</span>}
+          <span aria-hidden="true" className="winter-flake ml-2 align-middle text-base">❄︎</span>
         </h1>
       </header>
       {desktop ? (

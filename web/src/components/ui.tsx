@@ -339,7 +339,16 @@ export function Radio({ checked }: { checked: boolean }) {
 
 // --- sheet (bottom modal) -------------------------------------------------------------------------
 
-export function Sheet({ open, onClose, title, children, footer }: { open: boolean; onClose: () => void; title: string; children: ReactNode; footer?: ReactNode }) {
+export function Sheet({ open, onClose, title, description, children, footer, className, bodyClassName }: {
+  open: boolean;
+  onClose: () => void;
+  title: string;
+  description?: string;
+  children: ReactNode;
+  footer?: ReactNode;
+  className?: string;
+  bodyClassName?: string;
+}) {
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
@@ -355,12 +364,15 @@ export function Sheet({ open, onClose, title, children, footer }: { open: boolea
   return (
     <div className="fixed inset-0 z-50 flex items-end justify-center sm:items-center" role="dialog" aria-modal="true" aria-label={title}>
       <button type="button" aria-label="Закрыть" className="absolute inset-0 bg-black/70" onClick={onClose} />
-      <div className="anim-up pb-safe relative flex max-h-[88dvh] w-full max-w-lg flex-col rounded-t-2xl bg-surface sm:rounded-2xl">
+      <div className={cx('anim-up pb-safe relative flex max-h-[88dvh] w-full max-w-lg flex-col rounded-t-2xl bg-surface sm:rounded-2xl', className)}>
         <div className="flex items-center gap-2 border-b border-line px-4 py-2">
-          <h2 className="flex-1 truncate text-base font-bold">{title}</h2>
+          <div className="min-w-0 flex-1">
+            <h2 className="truncate text-base font-bold">{title}</h2>
+            {description && <p className="truncate text-sm text-muted">{description}</p>}
+          </div>
           <IconButton icon="x" label="Закрыть" onClick={onClose} />
         </div>
-        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">{children}</div>
+        <div className={cx('min-h-0 flex-1', bodyClassName ?? 'overflow-y-auto px-4 py-3')}>{children}</div>
         {footer && <div className="border-t border-line px-4 py-3">{footer}</div>}
       </div>
     </div>

@@ -9,6 +9,7 @@ import { enc, navigate } from '../lib/router';
 import { attempt } from '../lib/ui';
 import { artistSeed, canWave, startWave, trackSeed } from '../lib/wave';
 import { Icon, type IconName } from './Icon';
+import { LyricsSheet } from './LyricsSheet';
 import { PlaylistPicker, type PlaylistPick } from './pickers';
 import { IconButton, Sheet, cx } from './ui';
 
@@ -80,6 +81,7 @@ async function addToPlaylist(track: MenuTrack, pick: PlaylistPick): Promise<bool
 /** `inPlayer`: opened from a player (the mini player, `/player` and its queue): a wave started here is the player's. */
 function TrackMenu({ track, extra, inPlayer, onClose }: { track: MenuTrack; extra?: MenuExtra[]; inPlayer?: boolean; onClose: () => void }) {
   const [picking, setPicking] = useState(false);
+  const [showLyrics, setShowLyrics] = useState(false);
   const [busy, setBusy] = useState(false);
   const [replacing, setReplacing] = useState(false);
   const trackWave = trackSeed(track);
@@ -106,6 +108,15 @@ function TrackMenu({ track, extra, inPlayer, onClose }: { track: MenuTrack; extr
     });
   };
 
+  if (showLyrics) {
+    return <LyricsSheet track={{
+      ...track,
+      artist: track.listen?.artist ?? track.artist,
+      album: track.album ?? track.listen?.album,
+      duration_s: track.duration_s ?? track.listen?.duration_s,
+    }} onClose={onClose} />;
+  }
+
   if (picking)
     return (
       <PlaylistPicker
@@ -124,6 +135,7 @@ function TrackMenu({ track, extra, inPlayer, onClose }: { track: MenuTrack; extr
   return (
     <Sheet open onClose={onClose} title={`${track.artist} — ${track.title}`}>
       <div className="-mx-4 -my-3 flex flex-col py-1">
+        {track.title.trim() && <MenuItem icon="note" label="Посмотреть текст" onClick={() => setShowLyrics(true)} />}
         {queueable && (
           <>
             <MenuItem

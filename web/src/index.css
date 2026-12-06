@@ -196,3 +196,43 @@
     animation: none;
   }
 }
+
+.winter {
+  background-image:
+    radial-gradient(ellipse at 92% 0%, #82bad516, transparent 70%),
+    radial-gradient(ellipse at 4% 0%, #d7b3730d, transparent 64%);
+  background-size: 100% 16rem;
+  background-repeat: no-repeat;
+}
+
+.winter-snow,
+.winter-flake {
+  display: none;
+}
+
+.winter .winter-flake {
+  display: inline;
+  color: #b7d6e5;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .winter .winter-snow {
+    display: block;
+  }
+
+  .winter-snow span {
+    position: absolute;
+    top: -4px;
+    border-radius: 50%;
+    background: #e4f4ff;
+    opacity: 0;
+    animation-name: hm-snowfall;
+    animation-timing-function: linear;
+  }
+}
+
+@keyframes hm-snowfall {
+  0% { opacity: 0; transform: translate(0, 0); }
+  20%, 55% { opacity: 0.58; }
+  100% { opacity: 0; transform: translate(-18px, 72px); }
+}

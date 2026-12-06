@@ -201,8 +201,6 @@ export function PlayerPage() {
         <Button small variant="ghost" icon="note" onClick={() => setLyricsOpen(true)}>Текст</Button>
       </div>
       {lyricsOpen && <LyricsSheet key={track.ref} track={{ ...track, nd_song_id: info?.nd_song_id ?? track.nd_song_id }}
-        preview={info?.kind === 'preview'}
-        duration={info?.kind === 'preview' ? (track.duration_s ?? 0) : (duration || track.duration_s || 0)}
         onClose={() => setLyricsOpen(false)} />}
 
       {canWave() && waveSeed && (
