@@ -33,6 +33,7 @@ from app.models import CatalogCache, DownloadItem, Dislike, Import, ImportItem, 
 log = logging.getLogger(__name__)
 
 PLAY_KINDS = ("start", "skip", "finish")
+PLAYBACK_KINDS = (*PLAY_KINDS, "progress", "interrupted", "error")
 DEDUP_WINDOW = timedelta(minutes=5)
 MAX_FUTURE = timedelta(hours=1)  # a client clock this far ahead is wrong: the event gets the time it came in
 SYNC_EVERY_S = 3600
@@ -155,6 +156,7 @@ class Recorded:
     accepted: int = 0
     duplicates: int = 0
     rejected: list[dict[str, Any]] = field(default_factory=list)
+    before_reset: set[str] = field(default_factory=set)
 
 
 async def _track_length(s: AsyncSession, nd_song_id: str, duration_s: float | None) -> timedelta:
@@ -247,6 +249,7 @@ async def record_events(s: AsyncSession, user_id: int, raw: Iterable[Any], now: 
         except ValidationError as e:
             out.rejected.append({"index": i, "event_id": item.get("event_id") if isinstance(item, dict) else None,
                                  "detail": "; ".join(f"{'.'.join(map(str, x['loc']))}: {x['msg']}" for x in e.errors())})
+    cutoff = await _lock_listening_cutoff(s, user_id) if any(e.kind in PLAYBACK_KINDS for e in events) else None
     ids = {e.event_id for e in events}
     seen = set((await s.execute(select(PlayEvent.event_id).where(PlayEvent.user_id == user_id,
                                                                   PlayEvent.event_id.in_(ids)))).scalars())
@@ -261,12 +264,17 @@ async def record_events(s: AsyncSession, user_id: int, raw: Iterable[Any], now: 
         before_favorites = await snapshot(s, user_id, now)
     fill = Ids(s)
     for e in events:
+        raw_ts = e.ts.astimezone(UTC).replace(tzinfo=None) if e.ts.tzinfo else e.ts
+        if cutoff and e.kind in PLAYBACK_KINDS and raw_ts <= cutoff:
+            out.before_reset.add(e.event_id)
+            out.duplicates += 1
+            continue
         if e.event_id in seen:
             out.duplicates += 1
             continue
         seen.add(e.event_id)
         ref, nd = await fill.complete(e.ref, e.nd_song_id) if e.target_type == "track" else (e.ref, None)
-        metadata = await _listening_metadata(s, e, nd) if e.kind in ("start", "progress", "interrupted", "error", "skip", "finish") else None
+        metadata = await _listening_metadata(s, e, nd) if e.kind in PLAYBACK_KINDS else None
         values = dict(user_id=user_id, event_id=e.event_id, ts=event_time(e.ts, now), kind=e.kind, ref=ref,
                       nd_song_id=nd, position_s=e.position_s, duration_s=e.duration_s, context=e.context,
                       client=e.client, received_at=now, playback_id=e.playback_id, device_id=e.device_id,
@@ -409,12 +417,15 @@ async def import_scrobbles(user: User) -> int:
         rows = await nd.scrobbles_after(last)
     added = 0
     async with session_scope() as s:
+        cutoff = await _lock_listening_cutoff(s, user.id) if rows else None
         fill = Ids(s)
         for x in rows:
             song, sid = x.get("mediaFileId"), int(x["id"])
             if not song or not x.get("submissionTime"):
                 continue
             ts = datetime.fromtimestamp(int(x["submissionTime"]), UTC).replace(tzinfo=None)
+            if cutoff and ts <= cutoff:
+                continue
             length = await _track_length(s, song, None)
             superseded = await _listened_near(s, user.id, song, ts, length)
             ref, _ = await fill.complete(None, song)
@@ -430,9 +441,15 @@ async def import_scrobbles(user: User) -> int:
         if sync is None:
             sync = NavidromeSync(user_id=user.id, last_scrobble_id=0)
             s.add(sync)
-        sync.last_scrobble_id = max([last, *(int(x["id"]) for x in rows)])
+        sync.last_scrobble_id = max([sync.last_scrobble_id or 0, last, *(int(x["id"]) for x in rows)])
         sync.synced_at = utcnow()
     return added
+
+
+async def _lock_listening_cutoff(s: AsyncSession, user_id: int) -> datetime | None:
+    """Serialize ingestion with reset so an in-flight upload cannot put deleted plays back."""
+    return await s.scalar(update(User).where(User.id == user_id)
+                          .values(listening_reset_at=User.listening_reset_at).returning(User.listening_reset_at))
 
 
 async def sync_navidrome() -> int:

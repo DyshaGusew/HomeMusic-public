@@ -19,6 +19,10 @@ export interface MenuTrack {
   nd_song_id?: string | null;
   artist_ref?: string | null;
   album_ref?: string | null;
+  album?: string;
+  duration_s?: number | null;
+  source_url?: string | null;
+  download_item_id?: number | null;
   /** the song's Navidrome album and artist (the library pages of a browser) */
   nd_album_id?: string | null;
   nd_artist_id?: string | null;
@@ -77,6 +81,7 @@ async function addToPlaylist(track: MenuTrack, pick: PlaylistPick): Promise<bool
 function TrackMenu({ track, extra, inPlayer, onClose }: { track: MenuTrack; extra?: MenuExtra[]; inPlayer?: boolean; onClose: () => void }) {
   const [picking, setPicking] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [replacing, setReplacing] = useState(false);
   const trackWave = trackSeed(track);
   const artistWave = artistSeed(track);
   const target: DislikeTarget = { ref: track.ref, nd_song_id: track.nd_song_id, artist: track.artist, title: track.title };
@@ -148,6 +153,31 @@ function TrackMenu({ track, extra, inPlayer, onClose }: { track: MenuTrack; extr
             onClick={() => setPicking(true)}
           />
         )}
+        {(track.download_item_id || STANDALONE && (track.nd_song_id || track.ref)) && (
+          <MenuItem
+            icon="refresh"
+            label={replacing ? 'Открываем замену…' : 'Заменить'}
+            disabled={replacing}
+            onClick={async () => {
+              if (track.download_item_id && (!STANDALONE || !(track.nd_song_id || track.ref))) {
+                go(`/downloads/${track.download_item_id}`);
+                return;
+              }
+              setReplacing(true);
+              const item = await attempt(() => api.prepareReplacement({
+                ref: track.ref,
+                nd_song_id: track.nd_song_id,
+                source_url: track.source_url,
+                artist: track.artist,
+                title: track.title,
+                album: track.album ?? track.listen?.album,
+                duration_s: track.duration_s ?? track.listen?.duration_s,
+              }));
+              setReplacing(false);
+              if (item) go(`/downloads/${item.id}`);
+            }}
+          />
+        )}
         {extra?.map((x) => (
           <MenuItem
             key={x.label}
@@ -207,9 +237,9 @@ function TrackMenu({ track, extra, inPlayer, onClose }: { track: MenuTrack; extr
   );
 }
 
-function MenuItem({ icon, label, hint, active, onClick }: { icon: IconName; label: string; hint?: string; active?: boolean; onClick: () => void }) {
+function MenuItem({ icon, label, hint, active, disabled, onClick }: { icon: IconName; label: string; hint?: string; active?: boolean; disabled?: boolean; onClick: () => void }) {
   return (
-    <button type="button" onClick={onClick} className="flex min-h-14 items-center gap-4 px-4 py-2 text-left transition hover:bg-fg/5 active:bg-fg/10">
+    <button type="button" disabled={disabled} onClick={onClick} className="flex min-h-14 items-center gap-4 px-4 py-2 text-left transition hover:bg-fg/5 active:bg-fg/10 disabled:opacity-60">
       <Icon name={icon} size={22} className={cx('shrink-0', active ? 'text-accent' : 'text-muted')} />
       <span className="min-w-0 flex-1">
         <span className="block text-[15px]">{label}</span>

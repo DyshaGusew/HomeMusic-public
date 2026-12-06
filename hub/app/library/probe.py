@@ -159,6 +159,43 @@ async def compact_aac(path: Path, info: ProbeInfo, target_kbps: int) -> tuple[Pa
     return out, saved
 
 
+async def match_library_format(path: Path, info: ProbeInfo, dest: Path,
+                               aac_target_kbps: int | None = None) -> tuple[Path, ProbeInfo]:
+    """Keep the library filename while preparing a replacement in the corresponding audio container."""
+    suffix = dest.suffix.lower()
+    if suffix in (".m4a", ".mp4") and aac_target_kbps:
+        return await compact_aac(path, info, aac_target_kbps)
+    if suffix == path.suffix.lower():
+        return path, info
+    if suffix in (".m4a", ".mp4") and info.codec != "alac":
+        return await compact_aac(path, info, 256)
+    encoders = {
+        ".mp3": ("libmp3lame", "-q:a", "2"),
+        ".flac": ("flac",),
+        ".ogg": ("libvorbis", "-q:a", "5"),
+        ".oga": ("libvorbis", "-q:a", "5"),
+        ".opus": ("libopus", "-b:a", "160k"),
+        ".wav": ("pcm_s24le",),
+        ".aif": ("pcm_s24be",),
+        ".aiff": ("pcm_s24be",),
+        ".m4a": ("alac",),
+        ".mp4": ("alac",),
+    }
+    if suffix not in encoders:
+        raise ProbeError(f"Формат файла для замены не поддерживается: {suffix}")
+    out = path.with_name(f".{path.stem}.replacement{suffix}")
+    code, _, err = await _run(
+        ffmpeg_bin(), "-v", "error", "-nostdin", "-y", "-i", str(path), "-map", "0:a:0",
+        "-map_metadata", "-1", "-threads", "1", "-c:a", *encoders[suffix], str(out), timeout=300,
+    )
+    if code:
+        raise ProbeError(err.decode("utf-8", "replace").strip() or f"ffmpeg exited with {code}")
+    saved = await probe(out)
+    if saved.duration_s <= 0 or abs(saved.duration_s - info.duration_s) > 1:
+        raise ProbeError("После конвертации длительность файла изменилась")
+    return out, saved
+
+
 def parse_silencedetect(stderr: str) -> list[tuple[float, float]]:
     """Parse ffmpeg `silencedetect` log lines. An unterminated silence is closed at the input duration."""
     silences: list[tuple[float, float]] = []

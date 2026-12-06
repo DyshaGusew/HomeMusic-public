@@ -48,8 +48,8 @@ function censorship(c: Candidate): { text: string; tone: 'good' | 'bad' } | null
  * search's files it is among) it can be listened to: ▷ plays the list from it on, and while the row is on screen
  * the Hub opens the file in the background (`watchOnScreen`), so the tap starts at once. ♥ downloads that very file
  * and stars it after the import, like ♥ on a catalog track. A download preview plays one file on demand. */
-export function CandidateRow({ c, action, queue, preview }: {
-  c: Candidate; action?: ReactNode; queue?: readonly Candidate[]; preview?: boolean;
+export function CandidateRow({ c, action, queue, preview, showScore }: {
+  c: Candidate; action?: ReactNode; queue?: readonly Candidate[]; preview?: boolean; showScore?: boolean;
 }) {
   const ref = fileRef(c);
   const prefetch = !!queue;
@@ -88,7 +88,7 @@ export function CandidateRow({ c, action, queue, preview }: {
           {facts.map((f) => (
             <span key={f as string}>{f}</span>
           ))}
-          {c.score ? <span className="text-dim">совпадение {Math.round(c.score * 100)}%</span> : null}
+          {c.score || showScore ? <span className="text-dim">совпадение {Math.round((c.score ?? 0) * 100)}%</span> : null}
           {/^https?:\/\//i.test(c.page_url) && (
             <a href={c.page_url} target="_blank" rel="noreferrer noopener" className="inline-flex items-center gap-0.5 text-dim underline-offset-2 hover:underline" aria-label="Открыть страницу источника">
               источник <Icon name="external" size={12} />

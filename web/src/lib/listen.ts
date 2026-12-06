@@ -155,7 +155,6 @@ let prefetching: { key: string } | null = null;
 let prefetchRequest = Promise.resolve();
 const PREFETCH_TRACKS = 5;
 const LOCAL_PREFETCH_MAX = 8 * 1024 ** 2;
-const SAVING_PREFETCH_MAX = 2 * 1024 ** 2;
 const SAVE_DATA_KEY = 'hm-web-save-data';
 const localPrefetched = new Map<string, Blob>();
 let localPrefetchRequest: AbortController | null = null;
@@ -482,7 +481,7 @@ function stopPrefetch() {
 
 /** Keep only complete, size-bounded library files so the next track can play them directly. */
 async function prefetchLocal(ref: string, quality: 'mobile-aac' | undefined, plan: { key: string }) {
-  const limit = quality ? SAVING_PREFETCH_MAX : LOCAL_PREFETCH_MAX;
+  const limit = LOCAL_PREFETCH_MAX;
   const ctl = new AbortController();
   localPrefetchRequest = ctl;
   try {
@@ -964,7 +963,43 @@ window.addEventListener(HUB_DOWNLOAD_EVENT, (e) => {
   if (d?.ref && !d.star) markQueued(d.ref);
 });
 
+hubEvents.on('library', (event) => {
+  const refs = event.replaced_refs;
+  if (!refs?.length) return;
+  stopPrefetch();
+  for (const ref of refs) localPrefetched.delete(ref);
+  const currentSong = state.info?.nd_song_id ?? state.track?.nd_song_id;
+  if (state.track && (refs.includes(state.track.ref) || (currentSong && refs.includes(`nd:${currentSong}`)))) {
+    const autoplay = audio?.paused === false;
+    reportEnd(false, false, true);
+    start(state.queue, state.index, false, state.position, autoplay);
+  } else {
+    prefetchNext();
+  }
+});
+
 hubEvents.on('download', (d) => {
+  const oldRef = d.replacement_ref;
+  const songId = d.nd_song_id;
+  if (d.status === 'done' && oldRef && songId && state.queue.some((track) => track.ref === oldRef)) {
+    const replacements = new Map<ListenTrack, ListenTrack>();
+    const replaceTrack = (track: ListenTrack) => {
+      if (track.ref !== oldRef) return track;
+      const updated = replacements.get(track) ?? { ...track, ref: `nd:${songId}`, nd_song_id: songId };
+      replacements.set(track, updated);
+      return updated;
+    };
+    const queue = state.queue.map(replaceTrack);
+    if (unshuffled) unshuffled = unshuffled.map(replaceTrack);
+    if (state.track?.ref === oldRef) {
+      const autoplay = audio?.paused === false;
+      reportEnd(false, false, true);
+      start(queue, state.index, false, state.position, autoplay);
+    } else {
+      set({ queue });
+      prefetchNext();
+    }
+  }
   const ref = d.track_ref;
   // a download queued only for ♥ is never «качается», but once imported the track is in the library
   if (ref && d.star && d.status === 'done' && state.downloads.get(ref) !== 'done') {

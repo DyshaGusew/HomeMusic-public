@@ -82,7 +82,7 @@ export function PlayerPage() {
       <div className="flex min-h-14 items-center gap-1 px-2">
         <IconButton icon="down" label="Свернуть" onClick={() => goBack('/home')} />
         <div className="min-w-0 flex-1 text-center text-xs uppercase tracking-wide text-muted">{contextLabel(context, waveTitle)}</div>
-        <TrackMenuButton track={{ ...track, nd_song_id: info?.nd_song_id }} inPlayer />
+        <TrackMenuButton track={{ ...track, nd_song_id: info?.nd_song_id ?? track.nd_song_id, source_url: info?.page_url }} inPlayer />
       </div>
 
       <div className="px-6 pt-2">

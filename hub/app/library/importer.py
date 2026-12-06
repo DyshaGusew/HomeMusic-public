@@ -9,19 +9,20 @@ import asyncio
 import logging
 import os
 import shutil
+import tempfile
 import uuid
 from datetime import date, datetime
 from pathlib import Path, PurePosixPath
 
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import get_settings
-from app.library import tagger
+from app.config import DOWNLOAD_AAC_KBPS, get_settings
+from app.library import probe, tagger
 from app.library.layout import album_dirname, next_version_path, sanitize_component, track_filename, unique_path
 from app.matching.normalize import fingerprint, normalize_artist, normalize_title
-from app.models import Album, Track, utcnow
+from app.models import Album, DownloadItem, Track, utcnow
 
 log = logging.getLogger(__name__)
 
@@ -223,6 +224,43 @@ async def import_file(s: AsyncSession, src: Path, spec: ImportSpec) -> Track:
         await s.flush()
         log.info("imported %s", track.path, extra={"user_id": spec.added_by})
         return track
+
+
+async def replace_audio(s: AsyncSession, item: DownloadItem, track: Track, src: Path, info: probe.ProbeInfo,
+                        *, source: str, source_url: str, source_date: date | None,
+                        warnings: list[str]) -> bool:
+    """Keep the path, library row and tags that Navidrome uses for playlist and favorite identities."""
+    dest = library_abs(track.path).resolve()
+    if not dest.is_relative_to(get_settings().library_dir.resolve()) or not dest.is_file():
+        raise ValueError("Исходный файл трека отсутствует в библиотеке")
+    aac_target = DOWNLOAD_AAC_KBPS if get_settings().download_as_aac else None
+    prepared, info = await probe.match_library_format(src, info, dest, aac_target)
+    tags = tagger.TagData(title=track.title, artist=track.artist, source=source, source_url=source_url,
+                          source_date=source_date)
+    await asyncio.to_thread(tagger.write_replacement_tags, prepared, dest, tags)
+    track.duration_s = round(info.duration_s)
+    track.bitrate_kbps = info.bitrate_kbps
+    track.codec = info.codec
+    track.source, track.source_url, track.source_upload_date = source, source_url, source_date
+    track.warnings = warnings
+    with tempfile.TemporaryDirectory(prefix=".replace-", dir=dest.parent) as temp:
+        new_file, backup = Path(temp) / "new.part", Path(temp) / "old.part"
+        await asyncio.to_thread(shutil.copy2, prepared, new_file)
+        os.chmod(new_file, dest.stat().st_mode & 0o777)
+        updated = await s.execute(update(DownloadItem)
+            .where(DownloadItem.id == item.id, DownloadItem.status == "tagging")
+            .values(track_id=track.id, status="importing" if track.id else "done", error=None, warnings=warnings))
+        if not updated.rowcount:
+            await s.rollback()
+            return False
+        os.link(dest, backup)
+        os.replace(new_file, dest)
+        try:
+            await s.commit()
+        except BaseException:
+            os.replace(backup, dest)
+            raise
+    return True
 
 
 def staging_dir_for(kind: str, key: str | int) -> Path:

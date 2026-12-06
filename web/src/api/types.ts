@@ -426,6 +426,8 @@ export interface DownloadBatchOut {
 }
 
 export interface DownloadItemOut {
+  replacement?: boolean;
+  replacement_ref?: string | null;
   id: number;
   batch_id: number;
   status: DownloadStatus | string;
@@ -823,7 +825,7 @@ export interface ImportStartIn {
 }
 
 /** `manual`: the user picked the file by hand (`importPick`) — counted and listed as «Точно». */
-export type ImportMatch = 'owned' | 'exact' | 'probable' | 'not_found' | 'manual';
+export type ImportMatch = 'owned' | 'exact' | 'probable' | 'not_found' | 'manual' | 'confirmed';
 export type ImportItemStatus = 'pending' | 'waiting' | 'queued' | 'done' | 'failed' | 'not_found' | 'skipped';
 
 export interface ImportItemOut {
@@ -839,6 +841,7 @@ export interface ImportItemOut {
   ref?: string | null;
   match?: ImportMatch | null;
   score?: number | null;
+  match_reason?: string | null;
   status: ImportItemStatus | string;
   nd_song_id?: string | null;
   download_item_id?: number | null;
@@ -867,6 +870,7 @@ export interface LibraryEvent {
   kind: 'imported' | 'changed' | 'starred' | 'unstarred';
   album_id?: number | null;
   track_id?: number | null;
+  replaced_refs?: string[];
   /** starred / unstarred: songs the Hub (an import, a download queued with ♥, the assistant) starred or unstarred */
   song_ids?: string[];
 }

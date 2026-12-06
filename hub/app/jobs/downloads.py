@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.schemas import DownloadItemOut
@@ -29,7 +29,7 @@ from app.db import session_scope
 from app.events import bus
 from app.jobs.queue import PermanentError, enqueue, handler, notify, on_final_failure
 from app.library import probe
-from app.library.importer import ImportSpec, cleanup_dir, import_file, staging_dir_for
+from app.library.importer import ImportSpec, cleanup_dir, import_file, library_lock, replace_audio, staging_dir_for
 from app.library.navidrome import admin_client
 from app.library.owned import find_existing, quiet, star_only
 from app.matching.select import (
@@ -52,6 +52,7 @@ FAILED = ("failed", "needs_review")
 USER_FLAGS = ("star", "requested", "star_event_id", "star_cancelled", "star_failed", "favorite_client", "favorite_context")
 MAX_TRIES_PER_PROVIDER = 3
 MAX_SHOWN = 15  # candidates kept on the item for the user to pick from
+MAX_REPLACEMENT_CHOICES = 10
 MAX_SHOWN_REUPLOADS = 5
 SCAN_PASSES = 3  # more Navidrome scans after one that left tracks unlinked
 MAYBE_CENSORED = "Возможна цензура: копий без цензуры не нашлось"
@@ -67,13 +68,16 @@ async def item_links(s: AsyncSession, items: list[DownloadItem]) -> dict[int, tu
     songs = dict((await s.execute(select(Track.id, Track.nd_song_id).where(Track.id.in_(track_ids)))).all())         if track_ids else {}
     playlists = dict((await s.execute(
         select(DownloadBatch.id, DownloadBatch.target_playlist_id).where(DownloadBatch.id.in_(batch_ids)))).all())         if batch_ids else {}
-    return {i.id: (songs.get(i.track_id), playlists.get(i.batch_id)) for i in items}
+    return {i.id: (songs.get(i.track_id) or ((i.query_json or {}).get("replace_song_id") if i.status == "done" else None),
+                   playlists.get(i.batch_id)) for i in items}
 
 
 def item_out(item: DownloadItem, *, detail: bool = False,
              links: tuple[str | None, str | None] = (None, None)) -> DownloadItemOut:
-    q = (item.query_json or {}).get("query", {})
-    meta = (item.query_json or {}).get("meta") or {}
+    qj = item.query_json or {}
+    q = qj.get("query", {})
+    meta = qj.get("meta") or {}
+    replacement = qj.get("replacement") or {}
     return DownloadItemOut(
         id=item.id,
         batch_id=item.batch_id,
@@ -92,6 +96,8 @@ def item_out(item: DownloadItem, *, detail: bool = False,
         star=quiet(item.query_json),
         liked=bool((item.query_json or {}).get("star")) and not bool((item.query_json or {}).get("star_failed")),
         import_id=((item.query_json or {}).get("import") or {}).get("id"),
+        replacement=bool(replacement),
+        replacement_ref=replacement.get("ref") if not (qj.get("replace_track_id") or qj.get("replace_library_path")) else None,
         candidates=[Candidate(**c) for c in item.candidates_json or []] if detail else None,
         chosen=Candidate(**item.chosen_candidate_json) if item.chosen_candidate_json else None,
         created_at=item.created_at,
@@ -107,9 +113,14 @@ def item_ref(item: DownloadItem) -> str | None:
     return file_ref(c["provider"], c["provider_id"]) if c else None
 
 
-async def update_item(item_id: int, **fields: Any) -> DownloadItem | None:
+async def update_item(item_id: int, *, expected_status: str | None = None, **fields: Any) -> DownloadItem | None:
     async with session_scope() as s:
-        item = await s.get(DownloadItem, item_id)
+        if expected_status is None:
+            item = await s.get(DownloadItem, item_id)
+        else:
+            item = await s.scalar(update(DownloadItem)
+                .where(DownloadItem.id == item_id, DownloadItem.status == expected_status)
+                .values(status=expected_status).returning(DownloadItem))
         if item is None:
             return None
         if "query_json" in fields:
@@ -258,10 +269,11 @@ async def handle_download_item(job: Job) -> None:
             return
         qj = dict(item.query_json or {})
         chosen = item.chosen_candidate_json
-        force = item.force
+        force = item.force or bool(qj.get("replace_track_id") or qj.get("replace_library_path"))
         user_id = item.user_id
     accept_anyway = bool(qj.get("accept_anyway"))
     search_sources = bool((qj.get("import") or {}).get("search_sources"))
+    replacement = qj.get("replacement")
     q = TrackQuery(**qj["query"])
     meta: dict[str, Any] = dict(qj.get("meta") or {})
 
@@ -321,6 +333,10 @@ async def handle_download_item(job: Job) -> None:
             qj["query"], qj["provider_query"] = q.model_dump(), pq.model_dump()
             await update_item(item_id, query_json=qj)
 
+    if replacement and not chosen:
+        await search_replacements(item_id, pq, replacement)
+        return
+
     # 4. providers in order: search → rank → try the best files; the next provider is asked only if needed.
     # An explicit Russian track takes only copies known to be uncensored first (from the sources, then re-uploads
     # by small channels); a possibly censored copy is the last resort.
@@ -335,7 +351,8 @@ async def handle_download_item(job: Job) -> None:
     try:
         if chosen:
             ok, last_reason = await try_candidates(
-                item_id, user_id, q, meta, [Candidate(**chosen)], stage, force, accept_anyway=accept_anyway)
+                item_id, user_id, q, meta, [Candidate(**chosen)], stage, force,
+                accept_anyway=accept_anyway or bool(replacement))
             if ok:
                 return
         else:
@@ -415,7 +432,43 @@ async def handle_download_item(job: Job) -> None:
         await update_item(item_id, status="needs_review", error=f"Ни один кандидат не подошёл ({last_reason})")
 
 
-async def soulseek_candidates(q: TrackQuery, item_id: int) -> list[Candidate]:
+async def search_replacements(item_id: int, q: TrackQuery, original: dict[str, Any]) -> None:
+    """Offer one result per enabled source first, then fill open slots with more versions."""
+    names = get_settings().cfg.sources.configured_providers
+    providers = [svc.providers[name] for name in names if name in svc.providers and name != "soulseek"]
+    results = await asyncio.gather(*(search_provider(p, q, item_id, manual=True) for p in providers),
+                                   soulseek_candidates(q, item_id, manual=True))
+    *regular, soulseek = results
+    groups = [candidates for candidates, _ in regular] + [soulseek]
+    shown: list[Candidate] = []
+    original_ref = original.get("ref") or ""
+    seen_refs = {original_ref.replace("file:yt_reupload:", "file:ytdlp:", 1)} if original_ref else set()
+    seen_urls = {original["url"]} if original.get("url") else set()
+    while groups and len(shown) < MAX_REPLACEMENT_CHOICES:
+        for group in groups:
+            while group:
+                c = group.pop(0)
+                provider = "ytdlp" if c.provider == "yt_reupload" else c.provider
+                ref = file_ref(provider, c.provider_id)
+                if ref in seen_refs or (c.page_url and c.page_url in seen_urls):
+                    continue
+                seen_refs.add(ref)
+                if c.page_url:
+                    seen_urls.add(c.page_url)
+                shown.append(c)
+                break
+            if len(shown) == MAX_REPLACEMENT_CHOICES:
+                break
+        groups = [group for group in groups if group]
+    errors = [error for _, error in regular if error]
+    error = None
+    if not shown:
+        error = "Часть источников недоступна или не вернула файлы" if errors else "Источники не вернули варианты"
+    await update_item(item_id, expected_status="searching", status="needs_review", error=error,
+                      candidates_json=[c.model_dump(mode="json") for c in shown])
+
+
+async def soulseek_candidates(q: TrackQuery, item_id: int, *, manual: bool = False) -> list[Candidate]:
     """Soulseek files of the track when that source is on and logged in; otherwise none, and the download goes on
     with the regular sources at once (Soulseek is never waited for)."""
     p = svc.providers.get("soulseek")
@@ -424,34 +477,35 @@ async def soulseek_candidates(q: TrackQuery, item_id: int) -> list[Candidate]:
     if (state := await p.health()) != "ready":
         log.info("download %s: soulseek skipped (%s)", item_id, state)
         return []
-    cands, err = await search_provider(p, q, item_id)
+    cands, err = await search_provider(p, q, item_id, manual=manual)
     if err:
         log.info("download %s: %s", item_id, err)
     return cands
 
 
 async def search_provider(p, q: TrackQuery, item_id: int, *, limit: int = 15,
-                          enrich_top_n: int | None = None) -> tuple[list[Candidate], str | None]:
+                          enrich_top_n: int | None = None, manual: bool = False) -> tuple[list[Candidate], str | None]:
     """Search one provider, rank its results and enrich the top ones (hitmoz: Explicit, real bitrate).
     Listening asks for fewer results and enrichments (`limit`, `enrich_top_n`): it has to start fast.
     Files uploaded after the source's cutoff (`sources.uploaded_before`) are dropped."""
     cfg = get_settings().cfg.matching
-    cutoffs = get_settings().cfg.sources.uploaded_before
+    cutoffs = {} if manual else get_settings().cfg.sources.uploaded_before
     n_enrich = cfg.enrich_top_n if enrich_top_n is None else enrich_top_n
     try:
-        raw = await p.search(q, limit=limit)
+        query = q.model_copy(update={"duration_s": None}) if manual else q
+        raw = await p.search(query, limit=limit)
     except ProviderError as e:
         return [], f"{p.name}: {e}"
     except Exception as e:
         log.warning("provider %s search failed: %r", p.name, e, extra={"item_id": item_id})
         return [], f"{p.name}: {e!r}"
-    ranked = rank_candidates(q, [c for c in raw if uploaded_in_time(c, cutoffs)], cfg)
+    ranked = rank_candidates(q, [c for c in raw if uploaded_in_time(c, cutoffs)], cfg, manual=manual)
     if ranked and n_enrich:
         top = ranked[:n_enrich]
         enriched = await asyncio.gather(*(p.enrich(c) for c in top), return_exceptions=True)
         top = [e if isinstance(e, Candidate) else c for c, e in zip(top, enriched, strict=True)]
         # the track page may tell the upload date the search didn't
-        ranked = rank_candidates(q, [c for c in top if uploaded_in_time(c, cutoffs)] + ranked[n_enrich:], cfg)
+        ranked = rank_candidates(q, [c for c in top if uploaded_in_time(c, cutoffs)] + ranked[n_enrich:], cfg, manual=manual)
     return ranked, None
 
 
@@ -524,6 +578,37 @@ async def import_downloaded(item_id: int, user_id: int, q: TrackQuery, meta: dic
                             path: Path, check: probe.PostcheckResult, force: bool, *, warning: str | None = None) -> None:
     await update_item(item_id, status="tagging", progress=1)
     info = check.info
+    async with session_scope() as s:
+        item = await s.get(DownloadItem, item_id)
+        replace_query = (item.query_json or {}) if item else {}
+    replace_id = replace_query.get("replace_track_id")
+    replace_path = replace_query.get("replace_library_path")
+    if replace_id or replace_path:
+        async with library_lock, session_scope() as s:
+            track = await s.get(Track, replace_id) if replace_id else Track(
+                path=replace_path, title=q.title, artist=q.artist, nd_song_id=replace_query.get("replace_song_id"))
+            item = await s.get(DownloadItem, item_id)
+            if item is None or item.status == "cancelled":
+                return
+            if track is None:
+                raise PermanentError("Трек для замены отсутствует")
+            warnings = list(check.warnings) + ([warning] if warning else [])
+            if not await replace_audio(s, item, track, path, info or await probe.probe(path), source=cand.provider,
+                                       source_url=cand.page_url, source_date=cand.upload_date, warnings=warnings):
+                return
+            song_id = track.nd_song_id
+            catalog_id = track.deezer_track_id
+        from app.listen import forget
+
+        refs = {r for r in (meta.get("track_ref"), f"dz:{catalog_id}" if catalog_id else None,
+                            f"nd:{song_id}" if song_id else None) if r}
+        for ref in refs:
+            await forget(ref)
+        bus.publish_library_change({"kind": "changed", "track_id": replace_id, "replaced_refs": list(refs)})
+        if not replace_id:
+            bus.publish(user_id, "download", item_out(item, links=(song_id, None)).model_dump(mode="json"))
+        await after_import(user_id, linked=False)
+        return
     if get_settings().download_as_aac:
         path, info = await probe.compact_aac(path, info or await probe.probe(path), DOWNLOAD_AAC_KBPS)
     cover = await fetch_cover(meta.get("cover_url") or cand.cover_url)

@@ -406,26 +406,41 @@ def _ogg_cover(c: dict[str, list[str]]) -> bytes | None:
 
 def write_tags(path: Path, t: TagData) -> None:
     """Replace all tags in the file with `t` (retag from scratch). Supports mp3, m4a, flac, ogg, opus, wav, aiff."""
+    _write_canonical(path, _to_canonical(t), t.cover)
+
+
+def write_replacement_tags(path: Path, original: Path, t: TagData) -> None:
+    """Copy existing tags, including identifiers outside TagData, and update source attribution."""
+    _, fields, cover = _read_raw(original)
+    updates = _to_canonical(t)
+    for key in ("TITLE", "ARTIST"):
+        if key in fields:
+            updates.pop(key, None)
+    for key in ("HOMEMUSIC_SOURCE", "HOMEMUSIC_SOURCE_URL", "HOMEMUSIC_SOURCE_DATE"):
+        fields.pop(key, None)
+    _write_canonical(path, {**fields, **updates}, cover)
+
+
+def _write_canonical(path: Path, c: dict[str, list[str]], cover: bytes | None) -> None:
     path = Path(path)
     f = _open(path)
-    c = _to_canonical(t)
     if isinstance(f, MP3):
         tags = ID3()
-        _fill_id3(tags, c, t.cover)
+        _fill_id3(tags, c, cover)
         tags.save(path, v1=0, v2_version=4)  # replaces the whole ID3v2 tag, drops ID3v1
     elif isinstance(f, (WAVE, AIFF)):
         if f.tags is None:
             f.add_tags()
         else:
             f.tags.clear()
-        _fill_id3(f.tags, c, t.cover)
+        _fill_id3(f.tags, c, cover)
         f.save(v2_version=4)
     elif isinstance(f, MP4):
         if f.tags is None:
             f.add_tags()
         else:
             f.tags.clear()
-        _fill_mp4(f.tags, c, t.cover)
+        _fill_mp4(f.tags, c, cover)
         f.save()
     elif isinstance(f, FLAC):
         if f.tags is None:
@@ -434,8 +449,8 @@ def write_tags(path: Path, t: TagData) -> None:
             f.tags.clear()
         f.clear_pictures()
         _fill_vorbis(f.tags, c)
-        if t.cover:
-            f.add_picture(_flac_picture(t.cover))
+        if cover:
+            f.add_picture(_flac_picture(cover))
         f.save(deleteid3=True)
     elif isinstance(f, (OggVorbis, OggOpus, OggFLAC)):
         if f.tags is None:
@@ -443,8 +458,8 @@ def write_tags(path: Path, t: TagData) -> None:
         else:
             f.tags.clear()
         _fill_vorbis(f.tags, c)
-        if t.cover:
-            f.tags["METADATA_BLOCK_PICTURE"] = [base64.b64encode(_flac_picture(t.cover).write()).decode("ascii")]
+        if cover:
+            f.tags["METADATA_BLOCK_PICTURE"] = [base64.b64encode(_flac_picture(cover).write()).decode("ascii")]
         f.save()
     else:
         raise UnsupportedFormat(f"tag writing not supported for {type(f).__name__}: {path.name}")

@@ -207,6 +207,13 @@ class Runtime:
 _rt: dict[str, Runtime] = {}
 
 
+def forget_sessions(ids: list[str]) -> None:
+    for sid in ids:
+        if (rt := _rt.pop(sid, None)) is not None:
+            for task in rt.tasks:
+                task.cancel()
+
+
 async def _save(sid: str, rt: Runtime) -> None:
     async with session_scope() as s:
         row = await s.get(WaveSession, sid)
@@ -1110,15 +1117,16 @@ async def next_batch(user: User, sid: str, played: list[Any], queued: list[str])
         await asyncio.wait(set(rt.tasks), timeout=get_settings().wave_wait_s)
     async with rt.lock:
         async with session_scope() as s:
+            row = await s.scalar(update(WaveSession).where(WaveSession.id == sid, WaveSession.user_id == user.id)
+                                 .values(next_calls=WaveSession.next_calls + 1).returning(WaveSession))
+            if row is None:
+                raise WaveError(404, "Волна закончилась: запустите новую")
             recorded, events = await record(s, sid, user.id, played)
             if rt.state.taste_model == "v2":
                 events = list((await s.execute(select(PlayEvent).where(PlayEvent.user_id == user.id,
                     PlayEvent.context == f"wave:{sid}", PlayEvent.ts <= utcnow())
                     .order_by(PlayEvent.ts, PlayEvent.id))).scalars())
-            row = await s.get(WaveSession, sid)
-            seed_json = row.seed_json if row else None
-            if row is not None:
-                row.next_calls = (row.next_calls or 0) + 1
+            seed_json = row.seed_json
         await _profile(rt, user)  # Must follow the event transaction, including external state changes.
         await learn(sid, rt, events)
         st = rt.state

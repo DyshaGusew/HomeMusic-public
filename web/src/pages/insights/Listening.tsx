@@ -1,13 +1,18 @@
+import { useState } from 'react';
+import { api } from '../../api/client';
 import { insightsApi, type GeneratorStats, type ListeningOut } from '../../api/insights';
 import { BarsByDay, type DayBar } from '../../components/charts/BarsByDay';
 import { Heatmap } from '../../components/charts/Heatmap';
 import { SOURCE_GROUPS, seriesColor, sourceGroup } from '../../components/charts/palette';
 import { ShareBar } from '../../components/charts/ShareBar';
-import { ErrorState, Loading, Notice } from '../../components/ui';
+import { Button, ErrorState, Loading, Notice } from '../../components/ui';
 import { fmtDay, fmtListened, fmtNum, fmtPct, fmtStamp, fmtWhen, plural, seedKindLabel, sourceLabel, waveOriginLabel } from '../../lib/format';
 import { useAsync } from '../../lib/hooks';
 import { periodOf, periodRange, trackLink } from '../../lib/insights';
 import { navigate, useRoute } from '../../lib/router';
+import { stopListening } from '../../lib/listen';
+import { useSession } from '../../lib/session';
+import { attempt, confirmDialog } from '../../lib/ui';
 import { Block, Columns, Line, PeriodPicker, ScrollTable, ShowAll, Tile, Tiles, trackName } from './common';
 
 /** Shares of a code → count map, colored by rank. */
@@ -23,9 +28,28 @@ export const codeLine = (map: Record<string, number>, label: (code: string) => s
 export function ListeningTab({ userId }: { userId: number }) {
   const p = periodOf(useRoute().query);
   const res = useAsync((s) => insightsApi.listening(userId, periodRange(p), s), [userId, p]);
+  const { me } = useSession();
+  const [resetting, setResetting] = useState(false);
+  const reset = async () => {
+    if (!await confirmDialog({
+      title: 'Сбросить статистику прослушивания?',
+      body: 'История прослушиваний и пропусков будет удалена, текущая волна завершится. Лайки, отметки «Не нравится», плейлисты и файлы сохранятся.',
+      okLabel: 'Сбросить',
+      danger: true,
+    })) return;
+    setResetting(true);
+    stopListening();
+    if (await attempt(api.resetListening, 'Статистика прослушивания сброшена')) res.reload();
+    setResetting(false);
+  };
   return (
     <>
       <PeriodPicker />
+      {me.id === userId && (
+        <div className="px-4 pb-3">
+          <Button small variant="danger" busy={resetting} onClick={reset}>Сбросить статистику</Button>
+        </div>
+      )}
       {res.loading ? <Loading /> : res.error || !res.data ? <ErrorState text={res.error ?? 'Нет данных'} onRetry={() => res.reload()} /> : <Listening d={res.data} userId={userId} />}
     </>
   );

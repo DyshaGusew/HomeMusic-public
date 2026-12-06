@@ -411,7 +411,7 @@ function Progress({ imp, onChange }: { imp: ImportOut; onChange: (r: ImportOut) 
 
       <SectionTitle>Отчёт</SectionTitle>
       <ul className="mx-4 overflow-hidden rounded-xl bg-surface">
-        <ReportRow to={`/import/${imp.id}/items?match=exact,manual,owned`} icon="check" tone="text-accent" title="Точно" value={st.exact + st.owned} />
+        <ReportRow to={`/import/${imp.id}/items?match=exact,manual,confirmed,owned`} icon="check" tone="text-accent" title="Точно" value={st.exact + st.owned} />
         <ReportRow to={`/import/${imp.id}/items?match=probable`} icon="alert" tone="text-warn" title="Вероятно — проверьте" value={st.probable} />
         <ReportRow to={`/import/${imp.id}/items?match=not_found`} icon="x" tone="text-danger" title="Не найдено" value={st.not_found} />
         {st.failed > 0 && <ReportRow to={`/import/${imp.id}/items?status=failed`} icon="refresh" tone="text-danger" title="Не скачалось" value={st.failed} />}
@@ -497,6 +497,7 @@ const MATCH_LABEL: Record<string, [string, string]> = {
   owned: ['есть', 'text-accent'],
   exact: ['точно', 'text-accent'],
   manual: ['выбран вручную', 'text-accent'],
+  confirmed: ['проверен', 'text-accent'],
   probable: ['вероятно', 'text-warn'],
   not_found: ['не найдено', 'text-danger'],
 };
@@ -518,7 +519,7 @@ export function ImportItemsPage({ id, collectionId, match, status }: { id: numbe
   const res = useAsync((s) => api.importItems(id, { collection_id: collectionId, match, status, limit }, s), [id, collectionId, match, status, limit]);
   useHubEvent('import', (d) => d.id === id && res.reload(true));
   const coll = imp.data?.collections.find((c) => c.id === collectionId);
-  const title = coll?.title ?? (match === 'not_found' ? 'Не найдено' : match === 'probable' ? 'Вероятно' : status === 'failed' ? 'Не скачалось' : 'Точно');
+  const title = coll?.title ?? (match === 'not_found' ? 'Не найдено' : match === 'probable' ? 'Вероятно' : match === 'confirmed' ? 'Проверенные' : status === 'failed' ? 'Не скачалось' : 'Точно');
   const items = res.data?.items ?? [];
   const tracks = items.filter((x) => x.kind === 'track' && x.status !== 'skipped');
   const playable = tracks.filter((x) => x.nd_song_id || x.ref);
@@ -543,6 +544,11 @@ export function ImportItemsPage({ id, collectionId, match, status }: { id: numbe
     setBusyId(null);
     if (r) navigate(`/downloads/${r.download_item_id}`);
   };
+  const review = async (it: ImportItemOut) => {
+    setBusyId(it.id);
+    if (await attempt(() => api.importReview(it.id, it.match === 'probable'))) res.reload(true);
+    setBusyId(null);
+  };
 
   return (
     <div>
@@ -555,7 +561,13 @@ export function ImportItemsPage({ id, collectionId, match, status }: { id: numbe
         }
       />
       {match === 'not_found' && <p className="px-4 pb-2 text-sm text-muted">Хаб пока не нашёл подходящий файл. Можно поискать и выбрать его вручную.</p>}
-      {match === 'probable' && <p className="px-4 pb-2 text-sm text-muted">Похоже, но не наверняка (другая длительность или версия). Если трек не тот — выберите файл сами.</p>}
+      {(match === 'probable' || match === 'confirmed') && (
+        <div className="flex gap-4 px-4 pb-3 text-sm text-accent">
+          <Link to={`/import/${id}/items?match=${match === 'probable' ? 'confirmed' : 'probable'}`}>
+            {match === 'probable' ? 'Проверенные' : 'На проверку'}
+          </Link>
+        </div>
+      )}
       {res.loading ? (
         <SkeletonRows />
       ) : res.error ? (
@@ -565,7 +577,7 @@ export function ImportItemsPage({ id, collectionId, match, status }: { id: numbe
       ) : (
         <ul className="divide-y divide-line/60">
           {items.map((it, i) => (
-            <ItemRow key={it.id} n={i + 1} it={it} review={collectionId == null} busy={busyId === it.id} onPlay={it.kind === 'track' && (it.nd_song_id || it.ref) ? () => play(it) : undefined} onPick={() => pick(it)} />
+            <ItemRow key={it.id} n={i + 1} it={it} busy={busyId === it.id} onPlay={it.kind === 'track' && (it.nd_song_id || it.ref) ? () => play(it) : undefined} onPick={() => pick(it)} onReview={() => review(it)} />
           ))}
         </ul>
       )}
@@ -586,11 +598,11 @@ const listenItem = (x: ImportItemOut): ListenTrack => ({
   title: x.title, artist: x.artist, album: x.album ?? undefined, cover_url: x.cover_url, duration_s: x.duration_s,
 });
 
-/** `review`: a part of the report — a probable match offers to pick the file (in a collection it plays). */
-function ItemRow({ n, it, review, busy, onPlay, onPick }: { n: number; it: ImportItemOut; review: boolean; busy: boolean; onPlay?: () => void; onPick: () => void }) {
+function ItemRow({ n, it, busy, onPlay, onPick, onReview }: { n: number; it: ImportItemOut; busy: boolean; onPlay?: () => void; onPick: () => void; onReview: () => void }) {
   const [label, tone] = MATCH_LABEL[it.match ?? ''] ?? ['', ''];
   const state = rowState(it);
-  const needsPick = it.kind === 'track' && (it.status === 'not_found' || it.status === 'failed' || (review && it.match === 'probable' && it.status === 'waiting'));
+  const canReview = it.kind === 'track' && (it.match === 'probable' || it.match === 'confirmed') && it.status !== 'skipped';
+  const needsPick = it.kind === 'track' && ['not_found', 'failed'].includes(it.status);
   const href = it.kind === 'album' && it.ref ? `/album/${encodeURIComponent(it.ref)}` : it.kind === 'artist' && it.ref ? `/artist/${encodeURIComponent(it.ref)}` : it.download_item_id ? `/downloads/${it.download_item_id}` : null;
   const inner = (
     <>
@@ -607,7 +619,8 @@ function ItemRow({ n, it, review, busy, onPlay, onPick }: { n: number; it: Impor
     </>
   );
   return (
-    <li className="flex items-center gap-2 py-2 pl-2 pr-1">
+    <li className="py-2 pl-2 pr-1">
+      <div className="flex items-center gap-2">
       {href ? (
         <Link to={href} className="flex min-w-0 flex-1 items-center gap-3">
           {inner}
@@ -617,11 +630,11 @@ function ItemRow({ n, it, review, busy, onPlay, onPick }: { n: number; it: Impor
       )}
       {it.kind === 'track' && (it.ref?.startsWith('dz:') || it.nd_song_id) && (
         <TrackMenuButton
-          track={{ title: it.title, artist: it.artist, ref: it.ref, nd_song_id: it.nd_song_id }}
-          extra={it.status === 'done' && href ? [{ icon: 'refresh', label: 'Выбрать другую версию', onClick: () => navigate(href) }] : undefined}
+          track={{ title: it.title, artist: it.artist, ref: it.ref, nd_song_id: it.nd_song_id,
+            download_item_id: it.status === 'done' ? it.download_item_id : null }}
         />
       )}
-      {needsPick ? (
+      {needsPick && !canReview ? (
         <Button small busy={busy} onClick={onPick}>
           Выбрать файл
         </Button>
@@ -632,6 +645,26 @@ function ItemRow({ n, it, review, busy, onPlay, onPick }: { n: number; it: Impor
           <IconButton icon="play" label={`Слушать «${it.title}»`} onClick={onPlay} className="!text-accent" />
         )
       ) : null}
+      </div>
+      {canReview && (
+        <div className="space-y-2 pb-1 pl-9 pr-3 pt-2">
+          <p className="text-xs text-muted">
+            {it.match_reason ?? (it.score != null
+              ? `Оценка совпадения — ${Math.round(it.score * 100)}%. Причина для этого импорта не сохранилась.`
+              : 'Причина для этого импорта не сохранилась.')}
+          </p>
+          <div className="flex flex-wrap gap-2">
+            {it.status !== 'queued' && (
+              <Button small icon="refresh" disabled={busy} onClick={onPick}>
+                {it.nd_song_id ? 'Заменить' : 'Выбрать файл'}
+              </Button>
+            )}
+            <Button small icon="check" disabled={busy} onClick={onReview}>
+              {it.match === 'confirmed' ? 'Вернуть на проверку' : 'Отметить проверенным'}
+            </Button>
+          </div>
+        </div>
+      )}
     </li>
   );
 }

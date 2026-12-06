@@ -107,6 +107,43 @@ async def test_checkpoints_are_cumulative_and_retries_are_idempotent(env):
     assert legacy.listened_ms is None and legacy.playback_id is None
 
 
+async def test_reset_keeps_preferences_and_ignores_old_playback(env):
+    from app.db import session_scope
+    from app.models import SmartSession, User, WaveSession
+    from app.plays import import_scrobbles, record_events
+
+    c = env["client"]
+    old = datetime.now(UTC) - timedelta(minutes=10)
+    skip = ev("skip", at=old, nd_song_id="ndK", position_s=1)
+    like = ev("like", at=old, nd_song_id="ndK")
+    dislike = ev("dislike", at=old, nd_song_id="ndX")
+    assert (await post(c, skip, like, dislike))["accepted"] == 3
+    async with session_scope() as s:
+        user = await s.scalar(select(User).where(User.nd_username == "admin"))
+        user_id = user.id
+        other = User(nd_username="other", nd_password_enc=user.nd_password_enc)
+        s.add(other)
+        await s.flush()
+        await record_events(s, other.id, [skip])
+        s.add_all([WaveSession(id="test-wave", user_id=user_id),
+                   SmartSession(id="test-smart", user_id=user_id, context="likes")])
+
+    response = await c.post("/api/plays/reset")
+    assert response.status_code == 200, response.text
+    assert response.json()["deleted"] == 1
+    assert (await post(c, skip))["duplicates"] == 1
+    env["state"]["scrobbles"] = [{"id": 3, "mediaFileId": "ndK", "submissionTime": int(old.timestamp())}]
+    async with session_scope() as s:
+        user = await s.get(User, user_id)
+        assert await s.get(WaveSession, "test-wave") is None
+        assert await s.get(SmartSession, "test-smart") is None
+    assert await import_scrobbles(user) == 0
+    assert (await post(c, ev("start", nd_song_id="ndK")))["accepted"] == 1
+    rows = await stored()
+    assert {event.kind for event in rows if event.user_id == user_id} == {"start", "like", "dislike"}
+    assert [event.kind for event in rows if event.user_id != user_id] == ["skip"]
+
+
 async def test_listening_metadata_survives_library_deletion(env):
     from app.db import session_scope
     from app.models import Track

@@ -116,7 +116,7 @@ async def stats(s: AsyncSession, imp: Import, colls: list[ImportCollection]) -> 
         if match == "owned":
             out.owned += 1
             continue
-        if match in ("exact", "manual"):  # «manual»: the user picked the file by hand
+        if match in ("exact", "manual", "confirmed"):
             out.exact += 1
         elif match == "probable":
             out.probable += 1
@@ -169,13 +169,15 @@ async def import_out(s: AsyncSession, imp: Import) -> ImportOut:
     )
 
 
-def item_out(it: ImportItem, kind: str, nd_song_id: str | None = None, dl: DownloadItem | None = None) -> ImportItemOut:
+def item_out(it: ImportItem, kind: str, nd_song_id: str | None = None, dl: DownloadItem | None = None,
+             match_reason: str | None = None) -> ImportItemOut:
     raw = it.raw_json or {}
     return ImportItemOut(
         id=it.id, collection_id=it.collection_id, position=it.position, kind=ITEM_KIND.get(kind, "track"),
         artist=raw.get("artist") or raw.get("name") or "", title=raw.get("title") or raw.get("name") or "",
         album=raw.get("album"), duration_s=raw.get("duration_s"), cover_url=raw.get("cover_url"), ref=it.ref,
-        match=it.match, score=it.score, status=it.status, nd_song_id=nd_song_id, download_item_id=it.download_item_id,
+        match=it.match, score=it.score, match_reason=match_reason, status=it.status,
+        nd_song_id=nd_song_id, download_item_id=it.download_item_id,
         download_status=dl.status if dl else None, error=dl.error if dl else None,
     )
 

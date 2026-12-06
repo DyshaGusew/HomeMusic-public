@@ -9,7 +9,7 @@ import { DOWNLOAD_ACTIVE, fmtWhen, providerLabel, warningText } from '../lib/for
 import { useAsync } from '../lib/hooks';
 import { listen } from '../lib/listen';
 import { canPlay, playSongs } from '../lib/player';
-import { Link } from '../lib/router';
+import { Link, navigate } from '../lib/router';
 import { attempt } from '../lib/ui';
 
 export function DownloadDetailPage({ id }: { id: number }) {
@@ -81,10 +81,13 @@ export function DownloadDetailPage({ id }: { id: number }) {
           {(item.warnings ?? []).map((w, i) => (
             <Notice key={i}>{warningText(w)}</Notice>
           ))}
-          {item.status === 'needs_review' && (
+          {item.status === 'needs_review' && item.replacement && (
+            <Notice kind="info">Здесь могут быть версии с другим названием, исполнителем или длительностью. Прослушайте подходящий вариант перед заменой.</Notice>
+          )}
+          {item.status === 'needs_review' && !item.replacement && (
             <Notice kind="info">Подходящий файл не найден автоматически. Выберите вариант ниже или вставьте ссылку на страницу трека.</Notice>
           )}
-          {item.liked && item.status !== 'done' && (
+          {item.liked && !item.replacement && item.status !== 'done' && (
             <Notice kind="info">Загрузка по ♥: песня попадёт в «Понравившиеся», когда файл скачается.</Notice>
           )}
           <div className="flex flex-wrap gap-2 pt-1">
@@ -133,6 +136,19 @@ export function DownloadDetailPage({ id }: { id: number }) {
                 Слушать
               </Button>
             )}
+            {item.status === 'done' && item.nd_song_id && (
+              <Button small icon="refresh" busy={busy === 'replacement'} onClick={async () => {
+                setBusy('replacement');
+                const replacement = await attempt(() => api.prepareReplacement({
+                  ref: item.track_ref, nd_song_id: item.nd_song_id, title: item.title, artist: item.artist,
+                  album: item.album ?? undefined,
+                }));
+                setBusy(null);
+                if (replacement) navigate(`/downloads/${replacement.id}`);
+              }}>
+                Найти другие версии
+              </Button>
+            )}
             {item.status === 'done' && item.track_id && (
               <Link to={withQuery('/search', { q: `${item.artist} ${item.title}` })} className="inline-flex min-h-9 items-center gap-1 rounded-full bg-raised px-3.5 text-sm">
                 <Icon name="check" size={16} /> В библиотеке
@@ -179,12 +195,13 @@ export function DownloadDetailPage({ id }: { id: number }) {
                   <CandidateRow
                     c={c}
                     preview={previewRefs.has(fileRef(c))}
+                    showScore={item.replacement}
                     action={
                       isChosen ? (
                         <span className="text-sm text-accent">Выбран</span>
                       ) : (
                         <Button small icon="download" busy={busy === `c${i}`} disabled={active || busy !== null} onClick={() => run(`c${i}`, () => api.retry(item.id, { candidate_index: i }))}>
-                          {item.status === 'done' ? 'Скачать эту версию' : 'Скачать этот'}
+                          {item.replacement || item.status === 'done' ? 'Заменить этим файлом' : 'Скачать этот'}
                         </Button>
                       )
                     }

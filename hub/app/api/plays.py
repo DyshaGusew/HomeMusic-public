@@ -6,14 +6,14 @@ from datetime import date
 from zoneinfo import ZoneInfoNotFoundError
 
 from fastapi import APIRouter, Depends, HTTPException
-from sqlalchemy import select
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import plays
 from app.api.schemas import DislikeIn, DislikeOut, PlayEventRejected, PlayEventsIn, PlayEventsOut
 from app.auth import current_user
 from app.db import get_session
-from app.models import Dislike, User
+from app.models import Dislike, PlayEvent, SmartSession, User, WaveSession, utcnow
 
 router = APIRouter(tags=["plays"])
 
@@ -26,7 +26,9 @@ async def events(body: PlayEventsIn, user: User = Depends(current_user),
     r = await plays.record_events(s, user.id, body.events)
     # a catalog track the app played from its precache never asked the stream as a listen: its `start` is one
     # (a track of an economy import is downloaded once listened to)
-    refs = {e.get("ref") for e in body.events if isinstance(e, dict) and e.get("kind") == "start"}
+    refs = {e["ref"] for e in body.events if isinstance(e, dict) and e.get("kind") == "start"
+            and isinstance(e.get("ref"), str) and isinstance(e.get("event_id"), str)
+            and e["event_id"] not in r.before_reset}
     if refs := sorted(r for r in refs if isinstance(r, str) and r and not r.startswith("nd:")):
         from app.imports.core import listened
 
@@ -48,6 +50,23 @@ async def listening_summary(start: date, end: date, timezone: str = "UTC", user:
         return await summary(s, user.id, start, end, timezone)
     except (ZoneInfoNotFoundError, ValueError):
         raise HTTPException(422, "Unknown timezone") from None
+
+
+@router.post("/api/plays/reset")
+async def reset_listening(user: User = Depends(current_user),
+                          s: AsyncSession = Depends(get_session, scope="function")):
+    from app.mixes import smart, wave
+
+    await s.execute(update(User).where(User.id == user.id).values(listening_reset_at=utcnow()))
+    deleted = await s.execute(delete(PlayEvent).where(
+        PlayEvent.user_id == user.id, PlayEvent.kind.in_(plays.PLAYBACK_KINDS)))
+    waves = list(await s.scalars(delete(WaveSession).where(WaveSession.user_id == user.id).returning(WaveSession.id)))
+    smart_sessions = list(await s.scalars(delete(SmartSession).where(SmartSession.user_id == user.id)
+                                          .returning(SmartSession.id)))
+    await s.commit()
+    wave.forget_sessions(waves)
+    smart.forget_sessions(smart_sessions)
+    return {"deleted": deleted.rowcount or 0}
 
 
 def _out(d: Dislike) -> DislikeOut:

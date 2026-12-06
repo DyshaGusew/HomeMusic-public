@@ -451,6 +451,50 @@ async def test_download_all_searches_sources_for_existing_yandex_catalog_miss(en
     assert (result["status"], result["match"]) == (("done", "exact") if found else ("not_found", "not_found"))
 
 
+async def test_replacement_search_waits_for_file_selection(env, monkeypatch):
+    from datetime import date
+
+    from app.jobs import downloads
+    from app.services import svc
+
+    await add_library_track(KROVI, "ndOriginal")
+    original = cand("9", "https://audio.test/9", provider="hitmos_fm").model_copy(update={"duration_s": 245})
+    alternate = cand("10", "https://audio.test/10", provider="hitmos_fm").model_copy(update={"duration_s": 245})
+    extra = [cand(str(n), f"https://audio.test/{n}", provider="hitmos_fm") for n in range(11, 24)]
+    svc.providers["hitmos_fm"] = FakeProvider("hitmos_fm", [original, alternate, *extra])
+    weak = cand("20", "https://audio.test/20", provider="soundcloud", title="Другой трек (караоке)").model_copy(
+        update={"artist": "Другой артист", "duration_s": 400, "upload_date": date(2026, 6, 1)})
+    svc.providers["soundcloud"] = FakeProvider("soundcloud", [weak])
+    attempted = []
+
+    async def download(item_id, user_id, query, meta, candidates, stage, force, **kwargs):
+        assert force
+        assert kwargs["accept_anyway"]
+        attempted.extend(c.provider_id for c in candidates)
+        await downloads.update_item(item_id, status="done")
+        return True, ""
+
+    monkeypatch.setattr(downloads, "try_candidates", download)
+    c = env["client"]
+    response = await c.post("/api/downloads/replacement", json={
+        "title": KROVI["title"], "artist": KROVI["artist"], "nd_song_id": "ndOriginal",
+        "ref": "file:hitmos_fm:9",
+    })
+    assert response.status_code == 200, response.text
+    item_id = response.json()["id"]
+    [job] = await jobs("download_item")
+    await downloads.handle_download_item(job)
+    item = (await c.get(f"/api/downloads/{item_id}")).json()
+    assert item["replacement"] and item["status"] == "needs_review"
+    assert [candidate["provider_id"] for candidate in item["candidates"]] == ["10", "20", *map(str, range(11, 19))]
+    assert attempted == []
+
+    response = await c.post(f"/api/downloads/items/{item_id}/retry", json={"candidate_index": 1})
+    assert response.status_code == 200, response.text
+    await downloads.handle_download_item(job)
+    assert attempted == ["20"]
+
+
 async def test_second_import_reuses_the_matches(env):  # two whole imports: ~2x a scenario
     from app.services import svc
 
@@ -619,6 +663,7 @@ async def test_matching_verdicts(env, monkeypatch):
         got = {k: await resolve_track(s, "yandex", k, raw) for k, raw in cases.items()}
     assert (got["exact"].match, got["exact"].ref) == ("exact", "dz:100")
     assert (got["probable"].match, got["probable"].ref) == ("probable", "dz:300")
+    assert "30 с" in got["probable"].reason
     assert got["owned"].match == "owned" and got["owned"].track is not None
     assert (got["hitmoz"].match, got["hitmoz"].ref) == ("probable", "hm:55")
     assert got["nothing"].match == "not_found"
@@ -628,6 +673,31 @@ async def test_matching_verdicts(env, monkeypatch):
         assert (await resolve_track(s, "yandex", "exact", cases["exact"])).ref == "dz:100"  # remembered
         with pytest.raises(CatalogDown):
             await resolve_track(s, "yandex", "new", track("Кино", "Кукушка"))
+
+
+async def test_review_reports_reason_and_moves_track_between_lists(env):
+    from app.db import session_scope
+    from app.models import ImportItem, SourceMap
+
+    c = env["client"]
+    imp = await prepared(c)
+    async with session_scope() as s:
+        row = await s.scalar(select(ImportItem).where(ImportItem.import_id == imp["id"],
+                                                     ImportItem.external_id == "1").limit(1))
+        row.match, row.ref, row.score = "probable", "dz:100", 0.85
+        row_id = row.id
+        s.add(SourceMap(source="yandex", kind="track", external_id="1", ref="dz:100",
+                        match="probable", score=0.85, match_reason="Длительность отличается на 30 с"))
+    [row] = await items(c, imp, match="probable")
+    assert row["match_reason"] == "Длительность отличается на 30 с"
+    response = await c.post(f"/api/imports/items/{row_id}/review")
+    assert response.status_code == 200
+    assert not await items(c, imp, match="probable")
+    [row] = await items(c, imp, match="confirmed")
+    assert row["id"] == row_id
+    response = await c.post(f"/api/imports/items/{row_id}/review?confirmed=false")
+    assert response.status_code == 200
+    assert not await items(c, imp, match="confirmed")
 
 
 @pytest.mark.parametrize(("starred", "want", "again"), [

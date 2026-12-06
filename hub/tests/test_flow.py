@@ -312,6 +312,48 @@ async def test_download_import_scan_playlist_dedupe(env):
     assert r.json()["owned_status"] == "full"
 
 
+@pytest.mark.parametrize("aac", [False, True])
+async def test_replacement_keeps_the_file_path_and_playlist_entries(env, tmp_path, monkeypatch, aac):
+    from app.config import get_settings
+    from app.library.tagger import read_tags
+
+    monkeypatch.setattr(get_settings(), "download_as_aac", aac)
+    c = env["client"]
+    response = await c.post("/api/downloads", json={"items": [{"artist": "Кино", "title": "Группа крови"}],
+                                                    "new_playlist_name": "Проверка"})
+    assert response.status_code == 200
+    await drain_jobs()
+    [first] = (await c.get("/api/downloads")).json()
+    song_id = first["nd_song_id"]
+    assert (await c.post("/api/star", json={"song_ids": [song_id]})).status_code == 200
+    assert song_id and song_id in env["state"]["stars"]
+    [original] = list((env["music"] / "library").rglob("*.m4a" if aac else "*.mp3"))
+    uid = read_tags(original)["homemusic_track_id"]
+    original_bytes = original.read_bytes()
+    env["fake"].src = make_mp3(tmp_path / "replacement.mp3", bitrate="192k")
+    env["fake"].cands = lambda q: [found(q)[0].model_copy(update={"provider_id": "3", "page_url": "https://hm.test/song/3"})]
+
+    response = await c.post("/api/downloads/replacement", json={"artist": "Кино", "title": "Группа крови",
+                                                                "nd_song_id": song_id})
+    assert response.status_code == 200, response.text
+    item_id = response.json()["id"]
+    await drain_jobs()
+    options = (await c.get(f"/api/downloads/{item_id}")).json()
+    assert options["status"] == "needs_review" and options["candidates"]
+    assert original.read_bytes() == original_bytes
+    response = await c.post(f"/api/downloads/items/{item_id}/retry", json={"candidate_index": 0})
+    assert response.status_code == 200, response.text
+    await drain_jobs()
+
+    result = (await c.get(f"/api/downloads/{item_id}")).json()
+    assert (result["status"], result["track_id"], result["nd_song_id"]) == ("done", first["track_id"], song_id)
+    assert list(original.parent.glob(f"*{original.suffix}")) == [original]
+    assert original.read_bytes() != original_bytes
+    assert read_tags(original)["homemusic_track_id"] == uid
+    assert env["state"]["playlists"]["pl1"]["songs"] == [song_id]
+    assert env["state"]["stars"] == [song_id]
+
+
 async def test_downloads_can_be_stored_as_aac(env, tmp_path, monkeypatch):
     from app.config import get_settings
     from app.db import session_scope

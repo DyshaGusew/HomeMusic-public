@@ -287,6 +287,8 @@ export const api = {
     request<DownloadItemOut[]>('GET', withQuery('/api/downloads', { status, limit }), { signal }),
   downloadItem: (id: number, signal?: AbortSignal) =>
     request<DownloadItemOut>('GET', `/api/downloads/${id}`, { signal }),
+  prepareReplacement: (body: { ref?: string | null; nd_song_id?: string | null; source_url?: string | null; artist: string; title: string; album?: string; duration_s?: number | null }) =>
+    request<DownloadItemOut>('POST', '/api/downloads/replacement', { json: body }),
   retry: (id: number, body: RetryIn = {}) =>
     request<DownloadItemOut>('POST', `/api/downloads/items/${id}/retry`, { json: body }),
   cancel: (id: number) => request<DownloadItemOut>('POST', `/api/downloads/items/${id}/cancel`),
@@ -314,6 +316,7 @@ export const api = {
 
   // listening data for mixes: player events, «Не нравится»
   playEvents: (events: PlayEventIn[], expectedUserId?: number) => request<PlayEventsOut>('POST', '/api/plays/events', { json: { events, expected_user_id: expectedUserId } }),
+  resetListening: () => request<{ deleted: number }>('POST', '/api/plays/reset'),
   dislikes: (signal?: AbortSignal) => request<DislikeOut[]>('GET', '/api/dislikes', { signal }),
   dislike: (body: DislikeIn) => request<DislikeOut>('POST', '/api/dislikes', { json: body }),
   undislike: (q: { ref?: string | null; nd_song_id?: string | null; artist_ref?: string | null }) =>
@@ -391,6 +394,8 @@ export const api = {
   importCancel: (id: number) => request<ImportOut>('POST', `/api/imports/${id}/cancel`),
   importDelete: (id: number) => request<OkOut>('DELETE', `/api/imports/${id}`),
   importPick: (itemId: number) => request<{ download_item_id: number }>('POST', `/api/imports/items/${itemId}/pick`),
+  importReview: (itemId: number, confirmed: boolean) =>
+    request<{ ok: boolean }>('POST', withQuery(`/api/imports/items/${itemId}/review`, { confirmed })),
   importSkip: (itemId: number) => request<OkOut>('POST', `/api/imports/items/${itemId}/skip`),
 
   // assistant

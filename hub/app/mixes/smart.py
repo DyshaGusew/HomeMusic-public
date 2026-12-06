@@ -139,6 +139,13 @@ def _wire(rt: SmartRuntime) -> SmartRuntime:
 _rt: dict[str, SmartRuntime] = {}
 
 
+def forget_sessions(ids: list[str]) -> None:
+    for sid in ids:
+        if (rt := _rt.pop(sid, None)) is not None:
+            for task in rt.tasks:
+                task.cancel()
+
+
 async def _runtime(sid: str, user: User) -> SmartRuntime:
     rt = _rt.get(sid)
     if rt is None:
@@ -518,6 +525,10 @@ async def record(rt: SmartRuntime, raw: list[Any]):
             x = {**x, "context": context}
         events.append(x)
     async with session_scope() as s:
+        row = await s.scalar(update(SmartSession).where(SmartSession.id == rt.sid, SmartSession.user_id == rt.user_id)
+                             .values(next_calls=SmartSession.next_calls + 1).returning(SmartSession.id))
+        if row is None:
+            raise SmartError(404, "Умное перемешивание закончилось: запустите его заново")
         out = await record_events(s, rt.user_id, events)
         ids = [x["event_id"] for x in events if isinstance(x, dict) and x.get("context") == context
                and isinstance(x.get("event_id"), str)]
@@ -532,9 +543,6 @@ async def record(rt: SmartRuntime, raw: list[Any]):
             rows = list((await s.execute(select(PlayEvent).where(
                 PlayEvent.user_id == rt.user_id, PlayEvent.context == context, PlayEvent.ts <= utcnow())
                 .order_by(PlayEvent.ts, PlayEvent.id))).scalars())
-        row = await s.get(SmartSession, rt.sid)
-        if row is not None:
-            row.next_calls = (row.next_calls or 0) + 1
     return out, rows
 
 

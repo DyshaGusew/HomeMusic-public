@@ -357,6 +357,16 @@ class DownloadTrackIn(BaseModel):
     candidate: Candidate | None = None  # user picked this exact file (provider search)
 
 
+class ReplacementIn(BaseModel):
+    ref: str | None = Field(default=None, max_length=512)
+    source_url: str | None = Field(default=None, max_length=2048)
+    nd_song_id: str | None = Field(default=None, max_length=64)
+    artist: str = Field(max_length=512)
+    title: str = Field(min_length=1, max_length=512)
+    album: str | None = Field(default=None, max_length=512)
+    duration_s: int | None = None
+
+
 class DownloadIn(BaseModel):
     items: list[DownloadTrackIn] = []
     track_refs: list[str] = []
@@ -434,6 +444,8 @@ class DownloadItemOut(BaseModel):
     star: bool = False
     liked: bool = False  # queued with ♥: the song is starred once imported
     import_id: int | None = None  # queued by this import (`/api/imports`)
+    replacement: bool = False
+    replacement_ref: str | None = None
     candidates: list[Candidate] | None = None  # only in detail view
     preview_refs: list[str] | None = None  # playable candidates in the detail view
     chosen: Candidate | None = None
@@ -734,6 +746,7 @@ class ImportItemOut(BaseModel):
     ref: str | None = None  # catalog track / album / artist
     match: str | None = None  # owned/exact/probable/not_found/manual
     score: float | None = None
+    match_reason: str | None = None
     # pending/waiting/queued/done/failed/not_found/skipped
     status: str
     nd_song_id: str | None = None  # in the library: plays from Navidrome

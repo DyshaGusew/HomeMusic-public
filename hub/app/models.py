@@ -31,6 +31,7 @@ class User(Base):
     # the confirmed email the account registered with (lower case): sign-in by it, too
     email: Mapped[str | None] = mapped_column(String(320), unique=True)
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime)
+    listening_reset_at: Mapped[datetime | None] = mapped_column(DateTime)
 
 
 # Navidrome looks up usernames using SQLite's ASCII case-insensitive collation.
@@ -364,6 +365,7 @@ class SourceMap(Base):
     ref: Mapped[str | None] = mapped_column(String(64))
     match: Mapped[str] = mapped_column(String(16))  # exact/probable/not_found
     score: Mapped[float | None] = mapped_column(Float)
+    match_reason: Mapped[str | None] = mapped_column(Text)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
 
 

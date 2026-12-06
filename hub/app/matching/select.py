@@ -77,10 +77,10 @@ def uploaded_in_time(c: Candidate, cutoffs: dict[str, date]) -> bool:
     return before is None or c.upload_date is None or c.upload_date < before
 
 
-def rank_candidates(q: TrackQuery, cands: list[Candidate], cfg: MatchingCfg) -> list[Candidate]:
+def rank_candidates(q: TrackQuery, cands: list[Candidate], cfg: MatchingCfg, *, manual: bool = False) -> list[Candidate]:
     """Score, hard-filter and sort candidates; returns scored copies, best first.
 
-    Filters: artist similarity >= cfg.artist_min_ratio; duration within cfg.duration_tolerance_s (when both known);
+    Filters (automatic only): artist similarity >= cfg.artist_min_ratio; duration within cfg.duration_tolerance_s;
     cfg.reject_words present in the candidate but not requested by the query.
     Sort: score in 0.05 buckets desc -> explicit (clean if q.explicit is False) -> bitrate >= 320 -> upload date
     (before cfg.original_before first, then unknown, then newer; earlier first within a group) -> original order.
@@ -90,9 +90,8 @@ def rank_candidates(q: TrackQuery, cands: list[Candidate], cfg: MatchingCfg) -> 
     q_hay = _hay(q.artist, q.title, q.version)
     kept: list[tuple[tuple, Candidate]] = []
     for idx, c in enumerate(cands):
-        if q.duration_s and c.duration_s and abs(q.duration_s - c.duration_s) > cfg.duration_tolerance_s:
-            continue
-        if _rejected(c, q_hay, q_kind, cfg):
+        if not manual and ((q.duration_s and c.duration_s and abs(q.duration_s - c.duration_s) > cfg.duration_tolerance_s)
+                           or _rejected(c, q_hay, q_kind, cfg)):
             continue
         bd = score(
             q.artist,
@@ -105,7 +104,7 @@ def rank_candidates(q: TrackQuery, cands: list[Candidate], cfg: MatchingCfg) -> 
             cand_duration=c.duration_s,
             query_version=q.version,
         )
-        if bd.artist < cfg.artist_min_ratio:
+        if not manual and bd.artist < cfg.artist_min_ratio:
             continue
         kept.append((_sort_key(q, c, bd.total, idx, cfg), c.model_copy(update={"score": bd.total}, deep=True)))
     kept.sort(key=lambda kc: kc[0])

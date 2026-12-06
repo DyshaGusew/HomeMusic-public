@@ -3,17 +3,18 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.schemas import ImportIn, ImportItemsOut, ImportOut, ImportPickOut, ImportStartIn
 from app.auth import current_user
 from app.db import get_session
 from app.imports import apply, core
+from app.imports.resolve import match_differences
 from app.imports.sources import spotify
 from app.imports.sources.base import SourceError
 from app.jobs.queue import PRIORITY_IMPORT, PermanentError, enqueue, notify
-from app.models import DownloadItem, Import, ImportCollection, ImportItem, Track, User
+from app.models import CatalogCache, DownloadItem, Import, ImportCollection, ImportItem, SourceMap, Track, User
 
 router = APIRouter(prefix="/api/imports", tags=["imports"])
 
@@ -94,13 +95,34 @@ async def items(import_id: int, collection_id: int | None = None, status: str | 
     rows = (await s.execute(q.order_by(ImportCollection.position, ImportItem.position)
                             .offset(offset).limit(limit))).all()
     track_ids = {it.track_id for it, _ in rows if it.track_id}
-    songs = dict((await s.execute(select(Track.id, Track.nd_song_id).where(Track.id.in_(track_ids)))).all()) \
-        if track_ids else {}
+    tracks = {t.id: t for t in await s.scalars(select(Track).where(Track.id.in_(track_ids)))} if track_ids else {}
     dl_ids = {it.download_item_id for it, _ in rows if it.download_item_id}
     dls = {d.id: d for d in (await s.execute(select(DownloadItem).where(DownloadItem.id.in_(dl_ids)))).scalars()} \
         if dl_ids else {}
-    return ImportItemsOut(total=total, items=[
-        core.item_out(it, kind, songs.get(it.track_id), dls.get(it.download_item_id)) for it, kind in rows])
+    probable = {it.external_id for it, _ in rows if it.match in ("probable", "confirmed")}
+    reasons = dict((await s.execute(select(SourceMap.external_id, SourceMap.match_reason).where(
+        SourceMap.source == imp.source, SourceMap.kind == "track", SourceMap.external_id.in_(probable)))).all()) \
+        if probable else {}
+    keys = {f"dz:track:{it.ref[3:]}" for it, _ in rows
+            if it.external_id in probable and not reasons.get(it.external_id) and it.ref and it.ref.startswith("dz:")}
+    cached = dict((await s.execute(select(CatalogCache.key, CatalogCache.payload_json)
+                                  .where(CatalogCache.key.in_(keys)))).all()) if keys else {}
+    result = []
+    for it, kind in rows:
+        track = tracks.get(it.track_id)
+        reason = reasons.get(it.external_id)
+        if not reason and it.match in ("probable", "confirmed"):
+            if it.ref and it.ref.startswith("hm:"):
+                reason = "Найден файл на Hitmoz, но совпадение не подтверждено каталогом Deezer"
+            else:
+                candidate = cached.get(f"dz:track:{it.ref[3:]}") if it.ref and it.ref.startswith("dz:") else None
+                if not candidate and track:
+                    candidate = {"artist": track.artist, "title": track.title, "duration_s": track.duration_s}
+                if candidate:
+                    reason = ". ".join(match_differences(it.raw_json or {}, candidate)) or None
+        result.append(core.item_out(it, kind, track.nd_song_id if track else None,
+                                    dls.get(it.download_item_id), reason))
+    return ImportItemsOut(total=total, items=result)
 
 
 @router.post("/{import_id}/start", response_model=ImportOut)
@@ -213,6 +235,10 @@ async def pick(item_id: int, user: User = Depends(current_user),
     raw = it.raw_json or {}
     qj = {"query": apply.track_query(raw).model_dump(), "meta": {}, "import": {"id": imp.id, "item": it.id},
           "requested": True}  # a like gets its ♥ from the import, in order (`apply.sync_likes`)
+    if it.track_id and it.status == "done":
+        old = await s.get(Track, it.track_id)
+        if old:
+            qj.update(replace_track_id=old.id, replacement={"ref": it.ref, "url": old.source_url})
     dl = await apply.new_download(s, imp, qj, 0)
     # the user decides the file now: the row (and the same track in the other likes / playlists of the import) is no
     # longer «probable» / «not found», whatever the download ends with — even «already in the library»
@@ -226,6 +252,24 @@ async def pick(item_id: int, user: User = Depends(current_user),
     await s.commit()
     notify()
     return ImportPickOut(download_item_id=dl.id)
+
+
+@router.post("/items/{item_id}/review")
+async def review(item_id: int, confirmed: bool = True, user: User = Depends(current_user),
+                 s: AsyncSession = Depends(get_session, scope="function")):
+    it, coll, imp = await _own_item(s, user, item_id)
+    if coll.kind not in ("likes", "playlist") or it.match not in ("probable", "confirmed"):
+        raise HTTPException(409, "Эту строку нельзя отметить как проверенную")
+    previous, target = ("probable", "confirmed") if confirmed else ("confirmed", "probable")
+    await s.execute(update(ImportItem).where(
+        ImportItem.import_id == imp.id, ImportItem.external_id == it.external_id,
+        ImportItem.match == previous, ImportItem.status != "skipped",
+        ImportItem.collection_id.in_(select(ImportCollection.id).where(
+            ImportCollection.import_id == imp.id, ImportCollection.kind.in_(("likes", "playlist")))),
+    ).values(match=target))
+    await s.commit()
+    core.publish(imp)
+    return {"ok": True}
 
 
 @router.post("/items/{item_id}/skip")

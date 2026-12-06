@@ -30,5 +30,9 @@ class EventBus:
             except asyncio.QueueFull:
                 pass  # slow client: drop, it will refetch state on reconnect
 
+    def publish_library_change(self, data: dict[str, Any]) -> None:
+        for user_id in list(self._subs):
+            self.publish(user_id, "library", data)
+
 
 bus = EventBus()

@@ -3,21 +3,23 @@
 from __future__ import annotations
 
 import re
+from pathlib import PurePosixPath
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import listen
-from app.api.schemas import DownloadBatchOut, DownloadIn, DownloadItemOut, DownloadTrackIn, RetryIn
+from app.api.schemas import DownloadBatchOut, DownloadIn, DownloadItemOut, DownloadTrackIn, ReplacementIn, RetryIn
 from app.auth import current_user, user_navidrome
 from app.catalog.models import split_ref
 from app.db import get_session
 from app.events import bus
 from app.jobs.downloads import create_items, enqueue_scan, item_links, item_out, item_ref
 from app.jobs.queue import enqueue, notify
+from app.library.navidrome import SubsonicError
 from app.library.owned import ACTIVE_STATUSES, find_existing, quiet
-from app.models import DownloadBatch, DownloadItem, Job, PendingPlaylistAdd, User
+from app.models import DownloadBatch, DownloadItem, Job, PendingPlaylistAdd, Track, User
 from app.providers.base import Candidate, TrackQuery, file_ref
 from app.services import svc
 
@@ -51,6 +53,8 @@ async def join_active(s: AsyncSession, user: User, refs: list[str], *, star: boo
     changed: list[DownloadItem] = []
     for item in items:
         qj = dict(item.query_json or {})
+        if qj.get("replacement"):
+            continue
         ref = item_ref(item)
         if ref not in refs or ref in joined:
             continue
@@ -202,6 +206,68 @@ async def _own_item(s: AsyncSession, user: User, item_id: int) -> DownloadItem:
     return item
 
 
+@router.post("/replacement", response_model=DownloadItemOut)
+async def prepare_replacement(body: ReplacementIn, user: User = Depends(current_user),
+                              s: AsyncSession = Depends(get_session, scope="function")):
+    song_id = body.nd_song_id or (body.ref[3:] if body.ref and body.ref.startswith("nd:") else None)
+    track = await s.scalar(select(Track).where(Track.nd_song_id == song_id).limit(1)) if song_id else None
+    q = TrackQuery(artist=body.artist, title=body.title, album=body.album, duration_s=body.duration_s)
+    library_path = None
+    if song_id is None:
+        track = await find_existing(s, artist=q.artist, title=q.title, duration_s=q.duration_s,
+                                    deezer_track_id=body.ref[3:] if body.ref and body.ref.startswith("dz:") else None)
+    meta = {}
+    if track:
+        q = TrackQuery(artist=track.artist, title=track.title, album=track.album, duration_s=track.duration_s,
+                       isrc=track.isrc, explicit=track.explicit)
+        meta = {key: getattr(track, key) for key in
+                ("album", "album_artist", "year", "track_no", "disc_no", "genre", "deezer_track_id")}
+    elif song_id:
+        nd = user_navidrome(user)
+        try:
+            song = await nd.get_song(song_id)
+        except SubsonicError as e:
+            if e.code == 70:
+                raise HTTPException(404, "Трек не найден") from e
+            raise HTTPException(502, "Не удалось получить трек из Navidrome") from e
+        finally:
+            await nd.aclose()
+        if not song.get("title"):
+            raise HTTPException(404, "Трек не найден")
+        q = TrackQuery(artist=song.get("artist") or body.artist, title=song["title"],
+                       album=song.get("album"), duration_s=song.get("duration"))
+        meta = {"album": q.album}
+        reported = song.get("path")
+        if not reported:
+            raise HTTPException(409, "Navidrome не вернул путь к файлу")
+        path = PurePosixPath(reported)
+        if path.is_absolute() and not path.is_relative_to("/music"):
+            raise HTTPException(409, "Файл находится вне музыкальной папки")
+        library_path = (path.relative_to("/music") if path.is_absolute() else path).as_posix()
+    catalog_ref = f"dz:{track.deezer_track_id}" if track and track.deezer_track_id else body.ref
+    if catalog_ref and catalog_ref.startswith("dz:"):
+        meta.update(track_ref=catalog_ref, deezer_track_id=split_ref(catalog_ref)[1])
+    elif catalog_ref and catalog_ref.startswith("hm:"):
+        meta["track_ref"] = catalog_ref
+    original = {"ref": body.ref, "url": track.source_url if track else body.source_url}
+    qj = {"query": q.model_dump(), "meta": meta, "replacement": original, "requested": True}
+    if track:
+        qj["replace_track_id"] = track.id
+    elif library_path:
+        qj.update(replace_library_path=library_path, replace_song_id=song_id)
+    batch = DownloadBatch(user_id=user.id, origin="replacement", title=q.title)
+    s.add(batch)
+    await s.flush()
+    item = DownloadItem(batch_id=batch.id, user_id=user.id, query_json=qj, force=True)
+    s.add(item)
+    await s.flush()
+    await enqueue(s, "download_item", {"item_id": item.id})
+    out = item_out(item)
+    await s.commit()
+    notify()
+    return out
+
+
 @router.get("/{item_id}", response_model=DownloadItemOut)
 async def get_item(item_id: int, user: User = Depends(current_user), s: AsyncSession = Depends(get_session, scope="function")):
     item = await _own_item(s, user, item_id)
@@ -295,6 +361,11 @@ async def retry(item_id: int, body: RetryIn, user: User = Depends(current_user),
     else:
         chosen = None
         qj.pop("accept_anyway", None)
+    if chosen and previous_status == "done" and item.track_id:
+        qj["replace_track_id"] = item.track_id
+        qj.setdefault("replacement", {"ref": item_ref(item)})
+        for key in ("star", "star_event_id", "star_failed", "replaces"):
+            qj.pop(key, None)
     item = await s.scalar(
         update(DownloadItem)
         .where(DownloadItem.id == item_id, DownloadItem.status == previous_status,
