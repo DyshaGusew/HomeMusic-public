@@ -4,6 +4,7 @@ import type { LaunchOrigin, ListenOut } from '../api/types';
 import { startDownload } from './actions';
 import { STANDALONE } from './embedded';
 import { hubEvents } from './events';
+import { setMediaAction, setMediaPlaybackState, setNowPlaying, syncMediaPosition } from './mediaSession';
 import { NATIVE_PLAYING_EVENT, canPlayAll, pauseNative, webPlayerShown } from './player';
 import { listeningAccount, newEventId, newLaunch, playEvent, routeContext, type Launch } from './plays';
 
@@ -121,7 +122,15 @@ const subscribers = new Set<() => void>();
 
 function set(patch: Partial<ListenState>) {
   const shown = !!state.track;
+  const phase = state.phase;
   state = { ...state, ...patch };
+  if (state.track && (patch.queue || patch.index !== undefined || patch.repeat || patch.context)) {
+    updateMediaNext();
+  }
+  if (phase !== state.phase) {
+    if (state.phase === 'playing') setMediaPlaybackState('playing');
+    else if (['paused', 'ended', 'error'].includes(state.phase)) setMediaPlaybackState('paused');
+  }
   // Time updates are frequent; queue edits and controls must survive an immediate reload.
   persistListening(Object.keys(patch).some((key) => key !== 'position' && key !== 'duration'));
   if (!!state.track !== shown) webPlayerShown(!!state.track);
@@ -331,12 +340,18 @@ function el(): HTMLAudioElement {
       pendingSeek = 0;
     }
     sync();
+    syncMediaPosition(a);
   });
   a.addEventListener('timeupdate', sync);
-  a.addEventListener('durationchange', sync);
+  a.addEventListener('durationchange', () => {
+    sync();
+    syncMediaPosition(a);
+  });
+  a.addEventListener('ratechange', () => syncMediaPosition(a));
   a.addEventListener('play', pauseNative);
   a.addEventListener('playing', () => {
     set({ phase: 'playing', error: null });
+    syncMediaPosition(a);
     refreshInfo();
     reportStart();
     prefetchNext();
@@ -345,6 +360,7 @@ function el(): HTMLAudioElement {
   const suspendClock = () => { if (played?.started) { accrue(played); played.anchor = null; checkpoint(); } };
   a.addEventListener('seeking', suspendClock);
   a.addEventListener('seeked', () => {
+    syncMediaPosition(a);
     if (played?.started && !a.paused && a.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) played.anchor = performance.now();
   });
   a.addEventListener('waiting', () => {
@@ -357,6 +373,7 @@ function el(): HTMLAudioElement {
     suspendClock();
     stopPrefetch();
     if (!a.ended && (state.phase === 'playing' || state.phase === 'loading')) set({ phase: 'paused' });
+    if (state.phase === 'paused') syncMediaPosition(a);
   });
   // the same element plays on: it was unlocked by the first tap, so the next track may start without one
   a.addEventListener('ended', () => {
@@ -407,7 +424,14 @@ function start(queue: readonly ListenTrack[], index: number, auto = false, posit
   if (previousUrl) URL.revokeObjectURL(previousUrl);
   if (autoplay) play(a);
   else a.load();
-  mediaSession(track);
+  setNowPlaying(track);
+  syncMediaPosition();
+  setMediaAction('play', resume);
+  setMediaAction('pause', pause);
+  setMediaAction('seekto', (details) => {
+    if (details.seekTime !== undefined) seek(details.seekTime);
+  });
+  setMediaAction('previoustrack', prev);
   api.listen(track.ref, ctl.signal).then(
     (info) => {
       if (resolving !== ctl) return;
@@ -575,7 +599,7 @@ export function listen(track: ListenTrack, queue?: readonly ListenTrack[], conte
   startList(track, queue, context, origin);
 }
 
-function startList(track: ListenTrack, queue?: readonly ListenTrack[], context?: string, origin?: LaunchOrigin) {
+function startList(track: ListenTrack, queue?: readonly ListenTrack[], context?: string, origin?: LaunchOrigin, allowSmart = true) {
   listContext = context ?? routeContext();
   listLaunch = newLaunch(listContext, origin);
   const list = queue?.some((t) => t.ref === track.ref) ? queue : [track];
@@ -588,7 +612,7 @@ function startList(track: ListenTrack, queue?: readonly ListenTrack[], context?:
     start([list[at], ...shuffled(list.filter((_, i) => i !== at))], 0);
     // the smart shuffle chosen and this list is a playlist / «Понравившиеся»: the Hub orders it and puts recommendations
     // in, a moment after the tapped track has started (the plain shuffle plays until then)
-    if (smartChosen && smartHooks?.canStart()) {
+    if (allowSmart && smartChosen && smartHooks?.canStart()) {
       set({ smart: true });
       smartHooks.begin(list, list[at]);
     }
@@ -600,11 +624,11 @@ function startList(track: ListenTrack, queue?: readonly ListenTrack[], context?:
 }
 
 /** «Слушать» of a whole list: from its first track (with shuffle on, a random one). `shuffle` sets the mode. */
-export function listenAll(list: readonly ListenTrack[], opts: { shuffle?: boolean; context?: string; origin?: LaunchOrigin } = {}) {
+export function listenAll(list: readonly ListenTrack[], opts: { shuffle?: boolean; context?: string; origin?: LaunchOrigin; allowSmart?: boolean } = {}) {
   if (!list.length) return;
   if (opts.shuffle !== undefined) setModes({ shuffle: opts.shuffle });
   // starts over even when the first track is the one playing (listen() would pause it)
-  startList(state.shuffle ? list[Math.floor(Math.random() * list.length)] : list[0], list, opts.context, opts.origin);
+  startList(state.shuffle ? list[Math.floor(Math.random() * list.length)] : list[0], list, opts.context, opts.origin, opts.allowSmart);
 }
 
 // --- the queue: shuffle, repeat, «Играть следующим», «В очередь» -----------------------------------------
@@ -939,7 +963,12 @@ export function stopListening() {
   unshuffled = null;
   smartHooks?.end();
   set({ track: null, queue: [], index: 0, info: null, error: null, phase: 'paused', position: 0, duration: 0, smart: false });
-  if ('mediaSession' in navigator) navigator.mediaSession.metadata = null;
+  setNowPlaying(null);
+  setMediaPlaybackState('none');
+  syncMediaPosition();
+  for (const action of ['play', 'pause', 'seekto', 'nexttrack', 'previoustrack'] as const) {
+    setMediaAction(action, null);
+  }
 }
 
 /** Queues one catalog track (the Hub downloads the file that was listened to, if any). */
@@ -1014,22 +1043,6 @@ hubEvents.on('download', (d) => {
   set({ downloads: next });
 });
 
-/** Lock screen / headset controls in a phone browser (the app's WebView ignores them). */
-function mediaSession(track: ListenTrack) {
-  if (!('mediaSession' in navigator) || typeof MediaMetadata === 'undefined') return;
-  const ms = navigator.mediaSession;
-  ms.metadata = new MediaMetadata({
-    title: track.title,
-    artist: track.artist,
-    artwork: track.cover_url ? [{ src: track.cover_url, sizes: '500x500' }] : [],
-  });
-  try {
-    ms.setActionHandler('play', resume);
-    ms.setActionHandler('pause', pause);
-    ms.setActionHandler('seekto', (d) => d.seekTime !== undefined && seek(d.seekTime));
-    ms.setActionHandler('nexttrack', hasNext(state) || state.repeat === 'all' ? () => void next() : null);
-    ms.setActionHandler('previoustrack', prev);
-  } catch {
-    /* an action the browser doesn't know */
-  }
+function updateMediaNext() {
+  setMediaAction('nexttrack', hasNext(state) || (state.repeat === 'all' && !onWave()) ? () => void next() : null);
 }

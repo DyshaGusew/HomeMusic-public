@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
-import { api } from '../api/client';
-import type { NdAlbumOut, NdArtistOut, NdSongOut } from '../api/types';
+import { api, pagePaths } from '../api/client';
+import type { NdAlbumOut, NdArtistOut, NdSongOut, PlaylistPageOut } from '../api/types';
 import { playAll, TrackRow } from '../components/catalog';
 import { Icon } from '../components/Icon';
 import { LikeButton } from '../components/LikeButton';
@@ -8,7 +8,7 @@ import { NewReleaseRow } from '../components/NewReleases';
 import { Button, Cover, Empty, ErrorState, IconButton, PageHeader, SectionTitle, SkeletonRows, Spinner, cx } from '../components/ui';
 import { fmtLength, tracksWord } from '../lib/format';
 import { useHubEvent } from '../lib/events';
-import { useAsync, useRememberScrollX } from '../lib/hooks';
+import { useAsync, useCachedPage, useRememberPageScroll, useRememberScrollX } from '../lib/hooks';
 import { Link, enc, navigate } from '../lib/router';
 import { attempt, confirmDialog } from '../lib/ui';
 import { useSmartForPage, useSmartPage } from '../lib/smartShuffle';
@@ -79,17 +79,18 @@ export function NdArtistBubble({ artist, radio = false }: { artist: NdArtistOut;
 
 /** «Слушать» and «Перемешать» for a whole list. */
 export function ListActions({ tracks, context, children }: { tracks: readonly NdSongOut[]; context?: string; children?: ReactNode }) {
-  const smart = useSmartForPage() && (context === 'playlist' || context === 'liked'); // «Перемешать» is the smart shuffle
+  const playlist = context === 'playlist';
+  const smart = useSmartForPage() && context === 'liked';
   if (!tracks.length && !children) return null;
   return (
     <div className="flex gap-2 px-4 pb-3 pt-1">
       {tracks.length > 0 && (
         <>
           <Button variant="primary" icon="play" className="flex-1" onClick={() => playAll(tracks, { shuffle: false, context })}>
-            Слушать
+            {playlist ? 'По порядку' : 'Слушать'}
           </Button>
-          <Button icon={smart ? 'shuffleSmart' : 'shuffle'} className="flex-1" onClick={() => playAll(tracks, { shuffle: true, context })}>
-            Перемешать
+          <Button icon={smart ? 'shuffleSmart' : 'shuffle'} className="flex-1" onClick={() => playAll(tracks, { shuffle: true, context, allowSmart: !playlist })}>
+            {playlist ? 'Вперемешку' : 'Перемешать'}
           </Button>
         </>
       )}
@@ -194,20 +195,23 @@ export function ArtistRow({ artists, rowKey, radio }: { artists: NdArtistOut[]; 
 }
 
 export function PlaylistPage({ id }: { id: string }) {
-  const res = useAsync((s) => api.playlist(id, s), [id]);
+  const res = useCachedPage<PlaylistPageOut>(pagePaths.playlist(id));
+  useRememberPageScroll(res.data !== undefined);
   const p = res.data;
   useSmartPage(`playlist:${id}`, p?.name ?? null);
 
   const remove = async (i: number, t: NdSongOut) => {
-    if (await attempt(() => api.removeFromPlaylist(id, [i]), `«${t.title}» убран из плейлиста`))
+    if (await attempt(() => api.removeFromPlaylist(id, [i]), `«${t.title}» убран из плейлиста`)) {
       res.setData((prev) => (prev ? { ...prev, song_count: prev.song_count - 1, duration_s: Math.max(0, prev.duration_s - (t.duration_s ?? 0)), tracks: prev.tracks.filter((_, j) => j !== i) } : prev));
+      res.reload(true);
+    }
   };
   const drop = async () => {
     if (!p || !(await confirmDialog({ title: `Удалить плейлист «${p.name}»?`, body: 'Песни останутся в библиотеке.', okLabel: 'Удалить', danger: true }))) return;
     if (await attempt(() => api.deletePlaylist(id), 'Плейлист удалён')) navigate('/playlists', { replace: true });
   };
 
-  if (res.loading) return (<><PageHeader title="Плейлист" back="/playlists" /><SkeletonRows /></>);
+  if (res.loading && !p) return (<><PageHeader title="Плейлист" back="/playlists" /><SkeletonRows /></>);
   if (!p) return (<><PageHeader title="Плейлист" back="/playlists" /><ErrorState text={res.error ?? 'Плейлист не найден'} onRetry={() => res.reload()} /></>);
   return (
     <div>

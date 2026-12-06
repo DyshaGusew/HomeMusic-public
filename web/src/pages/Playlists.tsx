@@ -1,15 +1,17 @@
 import { useState, type FormEvent, type ReactNode } from 'react';
-import { api } from '../api/client';
+import { api, pagePaths } from '../api/client';
+import type { PlaylistOut } from '../api/types';
 import { Icon } from '../components/Icon';
 import { Button, Empty, ErrorState, PageHeader, SkeletonRows } from '../components/ui';
 import { fmtLength, tracksWord } from '../lib/format';
 import { STANDALONE } from '../lib/embedded';
-import { useAsync } from '../lib/hooks';
+import { useCachedPage, useRememberPageScroll } from '../lib/hooks';
 import { Link, enc } from '../lib/router';
 import { attempt } from '../lib/ui';
 
 export function PlaylistsPage() {
-  const res = useAsync((s) => api.playlists(s), []);
+  const res = useCachedPage<PlaylistOut[]>(pagePaths.playlists);
+  useRememberPageScroll(res.data !== undefined);
   const [name, setName] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -21,7 +23,8 @@ export function PlaylistsPage() {
     setBusy(false);
     if (p) {
       setName('');
-      res.setData((prev) => [p, ...(prev ?? [])]);
+      res.setData((prev) => [p, ...(prev ?? []).filter((item) => item.id !== p.id)]);
+      res.reload(true);
     }
   };
 
@@ -39,9 +42,9 @@ export function PlaylistsPage() {
           ? 'Плейлисты хранятся в Navidrome: те же, что в приложении HomeMusic.'
           : 'Плейлисты хранятся в Navidrome: слушайте и скачивайте их для офлайна в плеере (Tempus).'}
       </p>
-      {res.loading ? (
+      {res.loading && !res.data ? (
         <SkeletonRows />
-      ) : res.error ? (
+      ) : res.error && !res.data ? (
         <ErrorState text={res.error} onRetry={() => res.reload()} />
       ) : !res.data?.length ? (
         <Empty icon="playlist" title="Плейлистов пока нет" text="Создайте плейлист здесь или добавьте в него альбом со страницы альбома." />

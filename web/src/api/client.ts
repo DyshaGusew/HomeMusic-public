@@ -166,21 +166,29 @@ export async function request<T>(method: string, path: string, opts: RequestOpts
 // Short-lived cache for GET pages (back navigation feels instant).
 const cache = new Map<string, { at: number; data: unknown }>();
 const CACHE_TTL = 3 * 60 * 1000;
+let cacheVersion = 0;
 
 export async function cachedGet<T>(path: string, signal?: AbortSignal, fresh = false): Promise<T> {
   const hit = cache.get(path);
   if (!fresh && hit && Date.now() - hit.at < CACHE_TTL) return hit.data as T;
-  const data = await request<T>('GET', path, { signal });
-  cache.set(path, { at: Date.now(), data });
-  return data;
+  const version = cacheVersion;
+  try {
+    const data = await request<T>('GET', path, { signal });
+    if (!signal?.aborted && version === cacheVersion) cache.set(path, { at: Date.now(), data });
+    return data;
+  } catch (e) {
+    if (version === cacheVersion && e instanceof ApiError && [401, 403, 404].includes(e.status)) cache.delete(path);
+    throw e;
+  }
 }
 
-export function peekCache<T>(path: string): T | undefined {
+export function peekCache<T>(path: string, allowStale = false): T | undefined {
   const hit = cache.get(path);
-  return hit && Date.now() - hit.at < CACHE_TTL ? (hit.data as T) : undefined;
+  return hit && (allowStale || Date.now() - hit.at < CACHE_TTL) ? (hit.data as T) : undefined;
 }
 
 export function invalidateCache(prefix = '') {
+  cacheVersion++;
   for (const key of cache.keys()) if (key.startsWith(prefix)) cache.delete(key);
 }
 
@@ -232,6 +240,19 @@ export const isAbort = (e: unknown) => e instanceof DOMException && e.name === '
 
 const enc = encodeURIComponent;
 
+export const pagePaths = {
+  home: '/api/nd/home',
+  newReleases: '/api/catalog/new-releases',
+  playlists: '/api/playlists',
+  playlist: (id: string) => `/api/playlists/${enc(id)}`,
+};
+
+async function playlistMutation<T>(result: Promise<T>): Promise<T> {
+  const data = await result;
+  invalidateCache(pagePaths.playlists);
+  return data;
+}
+
 // --- typed endpoints ------------------------------------------------------------------------------
 
 export const api = {
@@ -271,8 +292,13 @@ export const api = {
   album: (ref: string, signal?: AbortSignal, fresh = false) =>
     cachedGet<AlbumOut>(`/api/catalog/album/${enc(ref)}`, signal, fresh),
   newReleases: (signal?: AbortSignal) =>
-    request<NewReleasesOut>('GET', '/api/catalog/new-releases', { signal }),
-  refreshNewReleases: () => request<NewReleasesOut>('POST', '/api/catalog/new-releases/refresh'),
+    request<NewReleasesOut>('GET', pagePaths.newReleases, { signal }),
+  refreshNewReleases: async () => {
+    const version = cacheVersion;
+    const data = await request<NewReleasesOut>('POST', `${pagePaths.newReleases}/refresh`);
+    if (version === cacheVersion) cache.set(pagePaths.newReleases, { at: Date.now(), data });
+    return data;
+  },
   artistReleases: (name: string, signal?: AbortSignal) =>
     request<AlbumOut[]>('GET', withQuery('/api/catalog/new-releases/artist', { name }), { signal }),
 
@@ -364,17 +390,17 @@ export const api = {
   },
 
   // playlists
-  playlists: (signal?: AbortSignal) => request<PlaylistOut[]>('GET', '/api/playlists', { signal }),
-  createPlaylist: (name: string) => request<PlaylistOut>('POST', '/api/playlists', { json: { name } }),
+  playlists: (signal?: AbortSignal) => request<PlaylistOut[]>('GET', pagePaths.playlists, { signal }),
+  createPlaylist: (name: string) => playlistMutation(request<PlaylistOut>('POST', pagePaths.playlists, { json: { name } })),
   addToPlaylist: (id: string, body: PlaylistAddIn) =>
-    request<OkOut>('POST', `/api/playlists/${enc(id)}/add`, { json: body }),
-  playlist: (id: string, signal?: AbortSignal) => request<PlaylistPageOut>('GET', `/api/playlists/${enc(id)}`, { signal }),
+    playlistMutation(request<OkOut>('POST', `${pagePaths.playlist(id)}/add`, { json: body })),
+  playlist: (id: string, signal?: AbortSignal) => request<PlaylistPageOut>('GET', pagePaths.playlist(id), { signal }),
   removeFromPlaylist: (id: string, indexes: number[]) =>
-    request<OkOut>('POST', `/api/playlists/${enc(id)}/remove`, { json: { indexes } }),
-  deletePlaylist: (id: string) => request<OkOut>('DELETE', `/api/playlists/${enc(id)}`),
+    playlistMutation(request<OkOut>('POST', `${pagePaths.playlist(id)}/remove`, { json: { indexes } })),
+  deletePlaylist: (id: string) => playlistMutation(request<OkOut>('DELETE', pagePaths.playlist(id))),
 
   // the Navidrome library (a browser shows it; the app has it natively)
-  ndHome: (signal?: AbortSignal) => request<NdHomeOut>('GET', '/api/nd/home', { signal }),
+  ndHome: (signal?: AbortSignal) => request<NdHomeOut>('GET', pagePaths.home, { signal }),
   ndLiked: (signal?: AbortSignal) => request<NdLikedOut>('GET', '/api/nd/liked', { signal }),
   ndArtists: (signal?: AbortSignal) => cachedGet<NdArtistOut[]>('/api/nd/artists', signal),
   ndArtist: (id: string, signal?: AbortSignal) => request<NdArtistPageOut>('GET', `/api/nd/artists/${enc(id)}`, { signal }),

@@ -3,6 +3,7 @@ import { useMemo, useSyncExternalStore, type AnchorHTMLAttributes, type MouseEve
 
 /** Fired by `navigate()` (pushState does not fire `hashchange`). */
 export const ROUTE_EVENT = 'hm:route';
+export const ROUTE_LEAVE_EVENT = 'hm:route-leave';
 
 function subscribe(cb: () => void) {
   window.addEventListener('hashchange', cb);
@@ -44,12 +45,12 @@ const idx = (): number => {
 
 export function navigate(to: string, opts: { replace?: boolean } = {}) {
   const target = '#' + to;
+  if (!opts.replace && window.location.hash === target) return;
+  window.dispatchEvent(new Event(ROUTE_LEAVE_EVENT));
   if (opts.replace) {
     window.history.replaceState({ idx: idx() }, '', target);
-  } else if (window.location.hash !== target) {
-    window.history.pushState({ idx: idx() + 1 }, '', target);
   } else {
-    return;
+    window.history.pushState({ idx: idx() + 1 }, '', target);
   }
   window.dispatchEvent(new Event(ROUTE_EVENT));
   window.scrollTo(0, 0);
@@ -57,7 +58,10 @@ export function navigate(to: string, opts: { replace?: boolean } = {}) {
 
 /** Go back if we have in-app history, otherwise to `fallback`. */
 export function goBack(fallback: string) {
-  if (idx() > 0) window.history.back();
+  if (idx() > 0) {
+    window.dispatchEvent(new Event(ROUTE_LEAVE_EVENT));
+    window.history.back();
+  }
   else navigate(fallback, { replace: true });
 }
 

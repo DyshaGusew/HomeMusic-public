@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { api } from '../api/client';
+import { api, pagePaths } from '../api/client';
+import type { NdHomeOut, NewReleasesOut } from '../api/types';
 import { ChartsSection } from '../components/Charts';
 import { Icon, type IconName } from '../components/Icon';
 import { FavoriteArtistRow, NewReleaseRow } from '../components/NewReleases';
@@ -10,7 +11,7 @@ import { Button, ErrorState, SectionTitle, Spinner } from '../components/ui';
 import { useDesktop } from '../lib/desktop';
 import { useHubEvent } from '../lib/events';
 import { fmtStamp } from '../lib/format';
-import { useAsync } from '../lib/hooks';
+import { useCachedPage } from '../lib/hooks';
 import { Link } from '../lib/router';
 import { useSession } from '../lib/session';
 import { attempt } from '../lib/ui';
@@ -22,9 +23,10 @@ import { MixCard } from './Mix';
  * user plays. Inside the app this is its native home screen. */
 export function HomePage() {
   const { me } = useSession();
-  const res = useAsync((s) => api.ndHome(s), []);
-  const releases = useAsync((s) => api.newReleases(s), []);
+  const res = useCachedPage<NdHomeOut>(pagePaths.home);
+  const releases = useCachedPage<NewReleasesOut>(pagePaths.newReleases);
   const [refreshing, setRefreshing] = useState(false);
+  const [showAllTracks, setShowAllTracks] = useState(false);
   const refresh = async () => {
     setRefreshing(true);
     const updated = await attempt(api.refreshNewReleases);
@@ -33,12 +35,18 @@ export function HomePage() {
   };
   useHubEvent('library', () => res.reload(true));
   const d = res.data;
+  const newTracks = releases.data?.new_tracks ?? [];
   const desktop = useDesktop();
+  const now = new Date();
+  const festive = now.getMonth() === 11 || (now.getMonth() === 0 && now.getDate() <= 10);
 
   return (
     <div className="pb-4">
       <header className="pt-safe px-4 pb-1 pt-4">
-        <h1 className="text-2xl font-bold">{greeting()}, {me.username}</h1>
+        <h1 className="text-2xl font-bold">
+          {greeting(now)}, {me.username}
+          {festive && <span aria-hidden="true" className="ml-2 align-middle text-base text-accent opacity-60">❄︎</span>}
+        </h1>
       </header>
       {desktop ? (
         <>
@@ -58,8 +66,10 @@ export function HomePage() {
         <Shortcut to="/lib/albums" icon="disc" title="Все альбомы" />
       </div>
       <div className="flex items-center justify-between gap-2 px-4 pt-4">
-        <span className="text-xs text-muted">
-          {releases.data ? `Проверено ${fmtStamp(releases.data.checked_at)}` : releases.loading ? 'Проверяем новинки…' : ''}
+        <span role="status" className="text-xs text-muted">
+          {refreshing || releases.loading ? 'Проверяем новинки…'
+            : releases.data ? `Проверено ${fmtStamp(releases.data.checked_at)}`
+            : releases.error ? 'Не удалось загрузить новинки' : ''}
         </span>
         <Button small variant="ghost" icon="refresh" busy={refreshing} disabled={releases.loading} onClick={refresh}>
           Обновить новинки
@@ -69,11 +79,15 @@ export function HomePage() {
         <>
           <NewReleaseRow title="Новинки любимых исполнителей" albums={releases.data.favorite_releases} showArtist />
           <FavoriteArtistRow artists={releases.data.favorite_artists} counts={releases.data.favorite_track_counts} />
-          {releases.data.new_tracks.length > 0 && (
+          {newTracks.length > 0 && (
             <section aria-label="Новые треки">
-              <SectionTitle>Новые треки</SectionTitle>
-              {releases.data.new_tracks.map((track) => (
-                <TrackRow key={track.ref} track={track} queue={releases.data?.new_tracks} />
+              <SectionTitle right={newTracks.length > 5 && (
+                <Button small variant="ghost" aria-expanded={showAllTracks} onClick={() => setShowAllTracks(!showAllTracks)}>
+                  {showAllTracks ? 'Свернуть' : 'Показать все'}
+                </Button>
+              )}>Новые треки</SectionTitle>
+              {(showAllTracks ? newTracks : newTracks.slice(0, 5)).map((track) => (
+                <TrackRow key={track.ref} track={track} queue={newTracks} />
               ))}
             </section>
           )}
@@ -81,11 +95,11 @@ export function HomePage() {
       )}
       <ChartsSection />
 
-      {res.loading ? (
+      {res.loading && !d ? (
         <div className="flex justify-center py-10">
           <Spinner className="text-accent" />
         </div>
-      ) : res.error ? (
+      ) : res.error && !d ? (
         <ErrorState text={res.error} onRetry={() => res.reload()} />
       ) : d ? (
         <>
@@ -105,8 +119,8 @@ export function HomePage() {
   );
 }
 
-function greeting(): string {
-  const h = new Date().getHours();
+function greeting(now: Date): string {
+  const h = now.getHours();
   return h < 5 ? 'Доброй ночи' : h < 12 ? 'Доброе утро' : h < 18 ? 'Добрый день' : 'Добрый вечер';
 }
 
