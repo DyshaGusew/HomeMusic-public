@@ -43,14 +43,14 @@ def recent_releases(albums: list[CatalogAlbum], today: date | None = None) -> li
 
 
 async def _artists(user_id: int) -> list[tuple[CatalogArtist, int]]:
-    from app.api.medialib import liked
+    from app.api.medialib import load_liked
 
     async with session_scope() as s:
         user = await s.get(User, user_id)
         library_likes = None
         if user:
             try:
-                library_likes = await liked(user=user, s=s)
+                library_likes = await load_liked(user, s)
             except Exception:
                 log.info("new releases: using saved favorites for %s", user_id, exc_info=True)
         favorites = list((await snapshot(s, user_id)).values())

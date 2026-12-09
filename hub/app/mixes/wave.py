@@ -1059,10 +1059,18 @@ async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, or
     async with session_scope() as s:
         await clear_old(s)
         mode = mode or (await settings_of(s, user.id)).mode
-    chart, chart_tracks = await _chart_seed(seed["chart"]) if seed and seed.get("chart") else (None, [])
-    seed_track, seed_artist = await _seed(seed, user) if seed and chart is None else (None, None)
-    async with session_scope() as s:
-        profile = await build_profile(s, user, model=cfg.taste_model)
+    async def load_seed():
+        if seed and seed.get("chart"):
+            chart, tracks = await _chart_seed(seed["chart"])
+            return chart, tracks, None, None
+        track, artist = await _seed(seed, user) if seed else (None, None)
+        return None, [], track, artist
+
+    async def load_profile():
+        async with session_scope() as s:
+            return await build_profile(s, user, model=cfg.taste_model)
+
+    (chart, chart_tracks, seed_track, seed_artist), profile = await asyncio.gather(load_seed(), load_profile())
     if isinstance(profile, V2Profile):
         from app.mixes.taste_select import prepare
         await prepare(profile)
@@ -1105,8 +1113,8 @@ async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, or
             rt.state.heard.add(fp_of(first))  # the radios' copies of the seed stay out
         gens = (chart_generators(profile, chart_tracks, chart_tracks[:CHART_SEEDS]) if chart is not None
                 else generators(profile, seed_track, seed_artist, seeds))
-        await _gather(sid, rt, list(gens.items()), lambda: len(rt.state.pool) >= 4 * BATCH)
-        tracks = await _hand_out(sid, rt, set(), first)
+        await _gather(sid, rt, list(gens.items()), lambda: len(rt.state.pool) >= 2 * BATCH)
+        tracks = await _hand_out(sid, rt, set(), first, early=client == "pwa")
         pending = bool(rt.tasks)
     return Batch(sid, title_of(seed_json), mode, seed_json, tracks, pending)
 
@@ -1137,7 +1145,8 @@ async def next_batch(user: User, sid: str, played: list[Any], queued: list[str])
     return Batch(sid, title_of(seed_json), rt.mode, seed_json, tracks, pending, recorded)
 
 
-async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand | None = None) -> list[build.Cand]:
+async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand | None = None, *,
+                    early: bool = False) -> list[build.Cand]:
     """Picks the next batch; it becomes the client's queue (the rest of the old one goes back to the pool). Their
     files are picked by the Hub now."""
     from app import listen
@@ -1152,21 +1161,52 @@ async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand |
                     del pool[ref]
         _session_weights(st, rt.profile)
     values: dict[str, float] = {}
-    tracks = pick(st, rt.profile, rt.mode, await _vectors(rt), queued=queued, first=first, values=values)
+    candidates = pick(st, rt.profile, rt.mode, await _vectors(rt), n=2 * BATCH,
+                      queued=queued, first=first, values=values)
+    # Check substitutes alongside the preferred tracks. A slow source must not
+    # keep a ready one out of the queue.
+    checks = {asyncio.create_task(listen.prepare_wave_file(c.track.ref)): c.track.ref for c in candidates}
+    ready: set[str] = set()
+    unavailable: set[str] = set()
+    if checks:
+        deadline = time.monotonic() + get_settings().wave_wait_s
+        early_exit = False
+        pending = set(checks)
+        try:
+            while pending and len(ready) < BATCH:
+                done, pending = await asyncio.wait(pending, timeout=max(0.0, deadline - time.monotonic()),
+                                                   return_when=asyncio.FIRST_COMPLETED)
+                if not done:
+                    if not early_exit:
+                        unavailable.update(checks[task] for task in pending)
+                    break
+                for task in done:
+                    (ready if task.result() else unavailable).add(checks[task])
+                if early and not early_exit and ready and (first is None or first.track.ref in ready):
+                    # The browser can start the first song and refill while it plays.
+                    deadline = min(deadline, time.monotonic() + 0.35)
+                    early_exit = True
+        finally:
+            for task in checks:
+                task.cancel()
+            await asyncio.gather(*checks, return_exceptions=True)
+    tracks = [c for c in candidates if c.track.ref in ready][:BATCH]
+    for ref in unavailable:
+        st.out.pop(ref, None)
+        st.pool.pop(ref, None)
     for ref in list(st.out):
         st.pool[ref] = st.out.pop(ref)
     for c in tracks:
         st.pool.pop(c.track.ref, None)
         st.out[c.track.ref] = c
+    if unavailable and len(st.pool) < POOL_LOW:
+        _refill(sid, rt)
     await _save(sid, rt)
     try:  # its own transaction after the state's: a failure here never costs the wave its answer or its state
         async with session_scope() as s:
             await save_items(s, sid, rt.user_id, tracks, values)
     except Exception:
         log.exception("wave %s: handed out tracks not recorded", sid)
-    stream = [c.track.ref for c in tracks if not c.nd_song_id and c.track.source != "nd"]
-    if stream:
-        listen.prefetch(rt.user_id, stream)
     # the light copies for a metered network (app.light): library songs plain, the others after their files load
     listen.warm_light([f"nd:{c.nd_song_id}" if c.nd_song_id else c.track.ref for c in tracks
                        if c.nd_song_id or c.track.source != "nd"])

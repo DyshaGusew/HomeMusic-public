@@ -67,6 +67,8 @@ async def env(hub_env):
         elif name == "getPlaylist":
             body = {"playlist": {"id": "pl1", "name": "Дорога", "songCount": 2, "duration": 465, "entry": SONGS}}
         elif name == "getCoverArt":
+            if p["id"] in state.get("cover_responses", {}):
+                return state["cover_responses"][p["id"]]()
             return httpx.Response(200, content=b"\xff\xd8jpeg", headers={"content-type": "image/jpeg"})
         return httpx.Response(200, json={"subsonic-response": {**OK, **body}})
 
@@ -76,7 +78,7 @@ async def env(hub_env):
             mock.route(host="navidrome.test").mock(side_effect=nd)
             async with app_client(app) as client:
                 await add_track("Кино", "Группа крови", "ndK", deezer_track_id="100")
-                yield {"client": client, "state": state}
+                yield {"client": client, "state": state, "mock": mock}
 
 
 async def add_track(artist: str, title: str, nd_song_id: str, **kw) -> int:
@@ -285,3 +287,72 @@ async def test_library_needs_a_session(hub_env):
     async with app.router.lifespan_context(app):
         async with app_client(app, login=None) as client:
             assert (await client.get("/api/nd/home")).status_code == 401
+
+
+async def test_nightly_liked_artwork_replaces_placeholder_and_serves_saved_sizes(env, monkeypatch):
+    from io import BytesIO
+
+    from PIL import Image
+
+    from app.catalog.models import CatalogTrack
+    from app.liked_artwork import warm_liked_artwork
+
+    def png(color: str, size: int) -> bytes:
+        stream = BytesIO()
+        Image.new("RGB", (size, size), color).save(stream, format="PNG")
+        return stream.getvalue()
+
+    placeholder = png("gray", 24)
+
+    def default_art():
+        return httpx.Response(200, content=placeholder, headers={"content-type": "image/png"})
+
+    env["state"]["cover_responses"] = {"": default_art, "al-alK": default_art}
+    cover_url = "https://cdn-images.dzcdn.net/test-cover.png"
+    cdn = env["mock"].get(cover_url).mock(
+        return_value=httpx.Response(200, content=png("red", 900), headers={"content-type": "image/png"}),
+    )
+    searched = []
+
+    async def find(query):
+        searched.append(query.title)
+        if query.title == "Без обложки":
+            return None
+        return CatalogTrack(ref="dz:123", id="123", source="dz", artist=query.artist, title=query.title,
+                            cover_url=cover_url)
+
+    monkeypatch.setattr("app.jobs.downloads.resolve_catalog_track", find)
+    client = env["client"]
+    r = await client.post("/api/star", json={
+        "targets": [{"ref": "hm:999", "target_data": {"title": "Без обложки", "artist": "Исполнитель"}}],
+        "event_id": "missing-artwork",
+    })
+    assert r.status_code == 200
+    before = (await client.get("/api/nd/liked")).json()["songs"]
+    assert {song["cover_small_url"] for song in before if song["owned"]} == {"/api/nd/cover/al-alK?size=300"}
+    assert not cdn.called
+
+    await warm_liked_artwork()
+    assert sorted(searched) == ["Без обложки", "Звезда"]
+    assert cdn.call_count == 1
+
+    songs = (await client.get("/api/nd/liked")).json()["songs"]
+    assert next(song for song in songs if song["ref"] == "hm:999")["cover_url"] is None
+    own = [song for song in songs if song["owned"]]
+    assert len({song["cover_url"] for song in own}) == 1
+    for field, size in (("cover_small_url", 256), ("cover_url", 800)):
+        reply = await client.get(own[0][field])
+        assert reply.status_code == 200
+        assert reply.headers["content-type"] == "image/jpeg"
+        assert "private" in reply.headers["cache-control"]
+        with Image.open(BytesIO(reply.content)) as image:
+            assert image.size == (size, size)
+
+    await warm_liked_artwork()
+    assert cdn.call_count == 1
+    assert len(searched) == 2
+
+    client.cookies.clear()
+    assert (await client.get(own[0]["cover_url"])).status_code == 401
+    assert (await client.post("/api/auth/login", json={"username": "other", "password": "otherpw"})).status_code == 200
+    assert (await client.get(own[0]["cover_url"])).status_code == 404

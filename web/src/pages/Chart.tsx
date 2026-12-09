@@ -1,9 +1,10 @@
-import { api } from '../api/client';
+import { pagePaths } from '../api/client';
+import type { ChartPageOut } from '../api/types';
 import { Collage } from '../components/Charts';
 import { TrackRow, listenTrack } from '../components/catalog';
 import { Button, ErrorState, IconButton, Loading } from '../components/ui';
 import { tracksWord } from '../lib/format';
-import { useAsync } from '../lib/hooks';
+import { useCachedPage } from '../lib/hooks';
 import { listenAll, shuffled } from '../lib/listen';
 import { canPlayAll, playTracks } from '../lib/player';
 import { goBack } from '../lib/router';
@@ -13,7 +14,7 @@ import { canWave, seedKey, startWave, useWave } from '../lib/wave';
  * wave (the Hub's «Моя волна» from the chart: its top places first, then what sounds like them and like the user). The
  * first request of a chart that was never made may take a minute: the Hub matches its names with the catalog. */
 export function ChartPage({ id }: { id: string }) {
-  const res = useAsync((s) => api.chart(id, s), [id]);
+  const res = useCachedPage<ChartPageOut>(pagePaths.chart(id));
   const { starting } = useWave();
 
   if (res.loading && !res.data)
@@ -23,7 +24,7 @@ export function ChartPage({ id }: { id: string }) {
         <Loading text="Собираю чарт… В первый раз это может занять до минуты" />
       </>
     );
-  if (res.error || !res.data)
+  if (!res.data)
     return (
       <>
         <Bar />

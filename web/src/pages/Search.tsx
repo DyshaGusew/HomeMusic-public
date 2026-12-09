@@ -14,14 +14,14 @@ import { STANDALONE } from '../lib/embedded';
 import { useHubEvent } from '../lib/events';
 import { fmtDuration } from '../lib/format';
 import { useAsync, useDebounced, useRememberScrollX, type AsyncState } from '../lib/hooks';
-import { extendQueue, markQueued, useListen } from '../lib/listen';
+import { extendQueue, listen, markQueued, useListen } from '../lib/listen';
 import { canPlay, canPlayAll, playList } from '../lib/player';
 import { Link, navigate } from '../lib/router';
 import { MixCard } from './Mix';
 
-export type SearchTab = 'catalog' | 'files' | 'reuploads';
+export type SearchTab = 'catalog' | 'lyrics' | 'files' | 'reuploads';
 
-export const searchTab = (v: string | null): SearchTab => (v === 'files' || v === 'reuploads' ? v : 'catalog');
+export const searchTab = (v: string | null): SearchTab => (v === 'lyrics' || v === 'files' || v === 'reuploads' ? v : 'catalog');
 
 export function SearchPage({ initialQuery, initialTab }: { initialQuery: string; initialTab: SearchTab }) {
   const [q, setQ] = useState(initialQuery);
@@ -70,7 +70,7 @@ export function SearchPage({ initialQuery, initialTab }: { initialQuery: string;
             maxLength={512}
             enterKeyHint="search"
             className="input h-12 rounded-full pl-11 pr-11"
-            placeholder="Исполнитель, альбом или трек"
+            placeholder={tab === 'lyrics' ? 'Строка из песни' : 'Исполнитель, альбом или трек'}
             aria-label="Поиск"
             value={q}
             onChange={(e) => setQ(e.target.value)}
@@ -95,6 +95,7 @@ export function SearchPage({ initialQuery, initialTab }: { initialQuery: string;
             onChange={setTab}
             options={[
               { value: 'catalog', label: 'Каталог' },
+              { value: 'lyrics', label: 'По тексту' },
               { value: 'files', label: 'Файлы' },
               { value: 'reuploads', label: 'Без цензуры' },
             ]}
@@ -104,7 +105,11 @@ export function SearchPage({ initialQuery, initialTab }: { initialQuery: string;
 
       {historyError && <div className="px-4 pb-3"><Notice>{historyError}</Notice></div>}
 
-      {!dq ? (
+      {tab === 'lyrics' ? (
+        dq.length >= 2 ? <LyricsResults key={dq} q={dq} /> : (
+          <Empty icon="note" title="Поиск по тексту" text="Введите фразу из песни. Поиск идёт по текстам из библиотеки и тем, которые уже загружались в плеере." />
+        )
+      ) : !dq ? (
         <>
           <MixCard />
           <WaveCard />
@@ -112,7 +117,7 @@ export function SearchPage({ initialQuery, initialTab }: { initialQuery: string;
           <RecentSearches onPick={setQ} />
         </>
       ) : tab === 'catalog' ? (
-        <CatalogResults q={dq} />
+        <CatalogResults q={dq} onSearchLyrics={() => setTab('lyrics')} />
       ) : tab === 'files' ? (
         <ProviderResults q={dq} />
       ) : (
@@ -283,7 +288,25 @@ function useMoreTracks(q: string, first: SearchOut | undefined) {
   return { tracks, trigger, sentinel, loading: cur.loading, failed: cur.failed, loadMore };
 }
 
-function CatalogResults({ q }: { q: string }) {
+function LyricsResults({ q }: { q: string }) {
+  const res = useAsync((signal) => api.searchLyrics(q, signal), [q]);
+  if (res.loading) return <SkeletonRows n={5} />;
+  if (res.error) return <ErrorState text={res.error} onRetry={() => res.reload()} />;
+  const tracks = res.data?.tracks ?? [];
+  const library = res.data?.library ?? [];
+  if (!tracks.length && !library.length) {
+    return <Empty icon="note" title="Строка не найдена" text="Попробуйте более короткую фразу. Поиск охватывает тексты, доступные на сервере." />;
+  }
+  return (
+    <section aria-label="Найдено по тексту">
+      <SectionTitle>Найдено по тексту</SectionTitle>
+      {tracks.map((t) => <TrackRow key={t.ref} track={t} queue={tracks} showAlbum link={false} />)}
+      {library.map((t) => <LibraryTrackRow key={t.id} t={t} />)}
+    </section>
+  );
+}
+
+function CatalogResults({ q, onSearchLyrics }: { q: string; onSearchLyrics: () => void }) {
   const res = useAsync((s) => api.search(q, s).then((out) => ({ q, out })), [q]);
   const fresh = res.data?.q === q ? res.data.out : peekCache<SearchOut>(withQuery('/api/search', { q }));
   // while a new search loads, the results of the previous one stay on screen
@@ -302,7 +325,11 @@ function CatalogResults({ q }: { q: string }) {
           <Notice>{data.errors.join('. ')}</Notice>
         </div>
       )}
-      {empty && <Empty icon="search" title="Ничего не найдено" text="Попробуйте другое написание или поищите среди файлов в источниках." />}
+      {empty && (
+        <Empty icon="search" title="Ничего не найдено" text="Попробуйте другое написание или поищите среди файлов в источниках.">
+          <Button icon="note" onClick={onSearchLyrics}>Искать по тексту</Button>
+        </Empty>
+      )}
 
       {data.library.length > 0 && (
         <section aria-label="В библиотеке">
@@ -366,6 +393,11 @@ function CatalogResults({ q }: { q: string }) {
 }
 
 function LibraryTrackRow({ t, onPlay }: { t: LibTrackOut; onPlay?: () => void }) {
+  const songId = t.nd_song_id;
+  const play = onPlay ?? (STANDALONE && songId ? () => listen({
+    ref: `nd:${songId}`, nd_song_id: songId, title: t.title, artist: t.artist,
+    album: t.album ?? undefined, duration_s: t.duration_s,
+  }, undefined, 'search') : undefined);
   const inner = (
     <>
       <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-md bg-accent/10 text-accent">
@@ -389,8 +421,8 @@ function LibraryTrackRow({ t, onPlay }: { t: LibTrackOut; onPlay?: () => void })
     <div className="flex items-center pr-1">
       {row}
       {t.nd_song_id && <TrackMenuButton track={{ title: t.title, artist: t.artist, nd_song_id: t.nd_song_id }} />}
-      <LikeButton songId={t.nd_song_id} title={t.title} className={cx('w-10', !onPlay && 'mr-1')} />
-      {onPlay && <IconButton icon="play" label={`Слушать «${t.title}»`} onClick={onPlay} className="!text-accent" />}
+      <LikeButton songId={songId} title={t.title} className={cx('w-10', !play && 'mr-1')} />
+      {play && <IconButton icon="play" label={`Слушать «${t.title}»`} onClick={play} className="!text-accent" />}
     </div>
   );
 }

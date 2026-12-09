@@ -1,9 +1,10 @@
 import { useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import { fmtDuration, providerLabel } from '../lib/format';
-import { downloadRef, hasNext, hasPrev, next, prev, seek, setVolume, stopListening, toggle, useListen } from '../lib/listen';
+import { downloadRef, hasNext, hasPrev, next, prev, setVolume, stopListening, toggle, useListen } from '../lib/listen';
 import { STANDALONE } from '../lib/embedded';
 import { addRec, hideRec } from '../lib/smartShuffle';
 import { Link, enc } from '../lib/router';
+import { useSeekBar } from '../lib/seekBar';
 import { DislikeButton } from './DislikeButton';
 import { Icon } from './Icon';
 import { LikeButton } from './LikeButton';
@@ -18,18 +19,15 @@ import { Cover, IconButton, Spinner, cx } from './ui';
  * inside the app — the album. */
 export function MiniPlayer() {
   const track = useListen((s) => s.track);
-  const phase = useListen((s) => s.phase);
+  const { duration, phase, shownPos, inputProps } = useSeekBar(track?.ref);
   const info = useListen((s) => s.info);
   const error = useListen((s) => s.error);
-  const position = useListen((s) => s.position);
-  const duration = useListen((s) => s.duration);
   const volume = useListen((s) => s.volume);
   const dl = useListen((s) => (s.track ? s.downloads.get(s.track.ref) : undefined));
   const canNext = useListen((s) => hasNext(s) || (s.repeat === 'all' && !s.context.startsWith('wave:')));
   const canPrev = useListen(hasPrev);
   const onWave = useListen((s) => s.context.startsWith('wave:'));
   const [busy, setBusy] = useState(false);
-  const [scrub, setScrub] = useState<number | null>(null);
   const box = useRef<HTMLDivElement>(null);
   const shown = !!track;
 
@@ -61,12 +59,6 @@ export function MiniPlayer() {
           ? 'Загрузка…'
           : null;
   const source = info?.kind === 'full' ? providerLabel(info.provider) : owned ? 'из библиотеки' : null;
-  const shownPos = scrub ?? Math.min(position, duration || position);
-  const pct = duration ? Math.min(100, (shownPos / duration) * 100) : 0;
-  const commit = () => {
-    if (scrub !== null) seek(scrub);
-    setScrub(null);
-  };
 
   const download = async () => {
     setBusy(true);
@@ -166,21 +158,7 @@ export function MiniPlayer() {
         <div className="flex items-center gap-2 pb-1 pl-1 pr-1 text-[11px] tabular-nums text-muted">
           <IconButton icon="prev" label={canPrev ? 'Предыдущий трек' : 'Сначала'} onClick={prev} size={16} className="h-8 w-8 text-muted" />
           <span className="w-9 shrink-0 text-right">{fmtDuration(shownPos) || '0:00'}</span>
-          <input
-            type="range"
-            className="hm-range min-w-0 flex-1"
-            aria-label="Перемотка"
-            min={0}
-            max={Math.max(1, Math.round(duration))}
-            step={1}
-            value={Math.round(shownPos)}
-            disabled={!duration || phase === 'resolving' || phase === 'error'}
-            style={{ '--p': `${pct}%` } as CSSProperties}
-            onChange={(e) => setScrub(Number(e.target.value))}
-            onPointerUp={commit}
-            onKeyUp={commit}
-            onBlur={commit}
-          />
+          <input key={track.ref} className="hm-range min-w-0 flex-1 touch-none" {...inputProps} />
           <span className="w-9 shrink-0">{fmtDuration(duration) || '–:––'}</span>
           <IconButton icon="next" label="Следующий трек" onClick={() => void next()} disabled={!canNext} size={16} className="h-8 w-8 text-muted" />
         </div>

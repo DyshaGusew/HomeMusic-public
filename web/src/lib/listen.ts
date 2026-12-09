@@ -160,14 +160,15 @@ let audio: HTMLAudioElement | null = null;
 export const listenAudio = (): HTMLAudioElement | null => audio;
 let pendingSeek = 0;
 let resolving: AbortController | null = null;
-let prefetching: { key: string } | null = null;
+let prefetching: { key: string; controller: AbortController } | null = null;
 let prefetchRequest = Promise.resolve();
 const PREFETCH_TRACKS = 5;
 const LOCAL_PREFETCH_MAX = 8 * 1024 ** 2;
 const SAVE_DATA_KEY = 'hm-web-save-data';
 const localPrefetched = new Map<string, Blob>();
-let localPrefetchRequest: AbortController | null = null;
 let playingObjectUrl: string | null = null;
+let sourceStartPosition = 0;
+let sourceHasPlayed = false;
 let saveData = STANDALONE;
 try { saveData = STANDALONE && localStorage.getItem(SAVE_DATA_KEY) !== 'off'; } catch { /* storage is optional */ }
 
@@ -350,6 +351,7 @@ function el(): HTMLAudioElement {
   a.addEventListener('ratechange', () => syncMediaPosition(a));
   a.addEventListener('play', pauseNative);
   a.addEventListener('playing', () => {
+    sourceHasPlayed = true;
     set({ phase: 'playing', error: null });
     syncMediaPosition(a);
     refreshInfo();
@@ -392,7 +394,9 @@ function el(): HTMLAudioElement {
       playingObjectUrl = null;
       const autoplay = state.phase !== 'paused';
       suspendClock();
-      pendingSeek = state.position;
+      // A file that failed to start can still have moved the media clock.
+      // Retry from the requested position until this source has begun playing.
+      pendingSeek = sourceHasPlayed ? a.currentTime : sourceStartPosition;
       if (autoplay) set({ phase: 'resolving' });
       a.src = listenStreamUrl(state.track.ref, saveData ? 'mobile-aac' : undefined);
       URL.revokeObjectURL(objectUrl);
@@ -427,6 +431,8 @@ function start(queue: readonly ListenTrack[], index: number, auto = false, posit
   const ctl = new AbortController();
   resolving = ctl;
   pendingSeek = position;
+  sourceStartPosition = position;
+  sourceHasPlayed = false;
   set({ track, queue, index, context: listContext, phase: autoplay ? 'resolving' : 'paused', info: null, error: null, position, duration: track.duration_s ?? 0 });
   stopPrefetch();
   const quality = saveData ? 'mobile-aac' : undefined;
@@ -489,60 +495,60 @@ function prefetchNext() {
   }
   const refs = [...new Set(upcoming.map((track) => track.ref))]
     .filter((ref) => ref !== state.track?.ref && (STANDALONE || !ref.startsWith('nd:')));
-  const key = JSON.stringify([quality, refs]);
+  const libraryRefs = new Set(upcoming.filter((track) => STANDALONE
+    && (track.ref.startsWith('nd:') || (quality && track.nd_song_id))).map((track) => track.ref));
+  const key = JSON.stringify([quality, refs, [...libraryRefs]]);
   if (prefetching?.key === key) return;
   stopPrefetch();
   for (const ref of localPrefetched.keys()) {
     if (!refs.includes(ref)) localPrefetched.delete(ref);
   }
   if (!refs.length) return;
-  const plan = { key };
+  const plan = { key, controller: new AbortController() };
+  const { signal } = plan.controller;
   prefetching = plan;
-  prefetchRequest = prefetchRequest.then(async () => {
-    for (const ref of refs) {
-      if (prefetching !== plan) return;
+  const warm = async (library: boolean) => {
+    for (const ref of refs.filter((ref) => libraryRefs.has(ref) === library)) {
+      if (signal.aborted) return;
       try {
-        if (!ref.startsWith('nd:') || quality) await api.listen(ref, undefined, true, quality);
-        if (prefetching === plan && ref.startsWith('nd:') && !localPrefetched.has(ref)) {
-          await prefetchLocal(ref, quality, plan);
-        }
+        if (library) {
+          if (!localPrefetched.has(ref)) await prefetchLocal(ref, quality, signal);
+        } else await api.listen(ref, signal, true, quality);
       } catch {
         // A background failure is retried by the player if it reaches this track.
       }
     }
+  };
+  // A slow catalog source must not block downloading the next library track.
+  prefetchRequest = prefetchRequest.then(async () => {
+    if (!signal.aborted) await Promise.all([warm(true), warm(false)]);
   });
 }
 
 function stopPrefetch() {
+  prefetching?.controller.abort();
   prefetching = null;
-  localPrefetchRequest?.abort();
 }
 
 /** Keep only complete, size-bounded library files so the next track can play them directly. */
-async function prefetchLocal(ref: string, quality: 'mobile-aac' | undefined, plan: { key: string }) {
+async function prefetchLocal(ref: string, quality: 'mobile-aac' | undefined, signal: AbortSignal) {
   const limit = LOCAL_PREFETCH_MAX;
-  const ctl = new AbortController();
-  localPrefetchRequest = ctl;
-  try {
-    const response = await fetch(listenStreamUrl(ref, quality), {
-      credentials: 'same-origin', signal: ctl.signal,
-      headers: { Range: `bytes=0-${limit - 1}`, 'X-HomeMusic-Prefetch': '1' },
-    });
-    const range = /^bytes 0-(\d+)\/(\d+)$/.exec(response.headers.get('Content-Range') ?? '');
-    const size = Number(response.headers.get('Content-Length'));
-    const complete = response.status === 200
-      || (response.status === 206 && range && Number(range[1]) + 1 === size && Number(range[2]) === size);
-    const type = response.headers.get('Content-Type')?.toLowerCase();
-    if (!complete || !Number.isSafeInteger(size) || size <= 0 || size > limit || !type?.startsWith('audio/')
-      || response.headers.get('X-HomeMusic-Variant') === 'original-pending') {
-      await response.body?.cancel();
-      return;
-    }
-    const file = await response.blob();
-    if (prefetching === plan && file.size === size) localPrefetched.set(ref, file);
-  } finally {
-    if (localPrefetchRequest === ctl) localPrefetchRequest = null;
+  const response = await fetch(listenStreamUrl(ref, quality), {
+    credentials: 'same-origin', signal,
+    headers: { Range: `bytes=0-${limit - 1}`, 'X-HomeMusic-Prefetch': '1' },
+  });
+  const range = /^bytes 0-(\d+)\/(\d+)$/.exec(response.headers.get('Content-Range') ?? '');
+  const size = Number(response.headers.get('Content-Length'));
+  const complete = response.status === 200
+    || (response.status === 206 && range && Number(range[1]) + 1 === size && Number(range[2]) === size);
+  const type = response.headers.get('Content-Type')?.toLowerCase();
+  if (!complete || !Number.isSafeInteger(size) || size <= 0 || size > limit || !type?.startsWith('audio/')
+    || response.headers.get('X-HomeMusic-Variant') === 'original-pending') {
+    await response.body?.cancel();
+    return;
   }
+  const file = await response.blob();
+  if (!signal.aborted && file.size === size) localPrefetched.set(ref, file);
 }
 
 // --- tracks on screen -------------------------------------------------------------------------------------
@@ -655,6 +661,7 @@ export function listenAll(list: readonly ListenTrack[], opts: { shuffle?: boolea
 let unshuffled: readonly ListenTrack[] | null = null;
 
 const SESSION_KEY = 'hm-listen-session:';
+const PLAYING_SESSION_KEY = 'hm-listen-playing:';
 let sessionAccount: number | null = null;
 let lastSaved = 0;
 
@@ -666,7 +673,6 @@ interface SavedSession {
   /** the list's launch: a reload goes on with the same one */
   launch?: Launch;
   position: number;
-  autoplay: boolean;
   shuffle: boolean;
   repeat: RepeatMode;
   /** Indices retain object identity, including duplicate tracks, after JSON serialization. */
@@ -676,16 +682,27 @@ interface SavedSession {
 
 function persistListening(force = false) {
   if (sessionAccount === null || (!force && Date.now() - lastSaved < 1000)) return;
+  const playingKey = PLAYING_SESSION_KEY + sessionAccount;
+  const playing = sourceHasPlayed && audio && !audio.paused && !audio.ended
+    && (state.phase === 'playing' || state.phase === 'loading');
+  if (!playing) {
+    try { sessionStorage.removeItem(playingKey); } catch { /* storage is optional */ }
+  }
   try {
     const key = SESSION_KEY + sessionAccount;
     if (!state.track) localStorage.removeItem(key);
     else {
       const saved: SavedSession = {
         version: 1, queue: [...state.queue], index: state.index, context: state.context, launch: listLaunch,
-        position: state.position, autoplay: listenBusy(), shuffle: state.shuffle, smart: state.smart, repeat: state.repeat,
+        position: state.position, shuffle: state.shuffle, smart: state.smart, repeat: state.repeat,
         originalOrder: unshuffled?.map((t) => state.queue.indexOf(t)).filter((i) => i >= 0) ?? null,
       };
-      localStorage.setItem(key, JSON.stringify(saved));
+      const snapshot = JSON.stringify(saved);
+      // Only a tab with active playback can resume automatically after reloading.
+      if (playing) {
+        try { sessionStorage.setItem(playingKey, snapshot); } catch { /* storage is optional */ }
+      }
+      localStorage.setItem(key, snapshot);
     }
     lastSaved = Date.now();
   } catch { /* Playback remains available when storage is full or disabled. */ }
@@ -697,8 +714,10 @@ export function restoreListening(account: number | null) {
   if (sessionAccount !== null) stopListening();
   sessionAccount = account;
   if (account === null || canPlayAll()) return;
+  let playing: SavedSession | null = null;
+  try { playing = JSON.parse(sessionStorage.getItem(PLAYING_SESSION_KEY + account) ?? 'null'); } catch { /* use the saved queue */ }
   try {
-    const saved = JSON.parse(localStorage.getItem(SESSION_KEY + account) ?? 'null') as SavedSession | null;
+    const saved = playing ?? JSON.parse(localStorage.getItem(SESSION_KEY + account) ?? 'null') as SavedSession | null;
     const validTrack = (t: ListenTrack) => t && typeof t.ref === 'string' && !!t.ref && typeof t.title === 'string' && typeof t.artist === 'string';
     if (!saved || saved.version !== 1 || !Array.isArray(saved.queue) || !saved.queue.length || !saved.queue.every(validTrack)
       || !Number.isInteger(saved.index) || saved.index < 0 || saved.index >= saved.queue.length
@@ -710,7 +729,7 @@ export function restoreListening(account: number | null) {
       ? { id: saved.launch.id, origin: typeof saved.launch.origin === 'string' ? saved.launch.origin : null }
       : newLaunch(saved.context);
     set({ shuffle: saved.shuffle === true, smart: saved.smart === true, repeat: saved.repeat === 'all' || saved.repeat === 'one' ? saved.repeat : 'off' });
-    start(saved.queue, saved.index, false, saved.position, saved.autoplay === true);
+    start(saved.queue, saved.index, false, saved.position, playing !== null);
     smartHooks?.restored();
   } catch { /* Ignore an incomplete or obsolete snapshot. */ }
 }
@@ -957,6 +976,7 @@ export function setVolume(volume: number) {
 
 export function seek(seconds: number) {
   if (!audio || !Number.isFinite(seconds)) return;
+  if (!sourceHasPlayed) sourceStartPosition = Math.max(0, seconds);
   if (audio.readyState === HTMLMediaElement.HAVE_NOTHING) pendingSeek = Math.max(0, seconds);
   else { pendingSeek = 0; audio.currentTime = seconds; }
   set({ position: seconds });

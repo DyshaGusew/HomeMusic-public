@@ -34,6 +34,7 @@ export function HomePage() {
   const releases = useCachedPage<NewReleasesOut>(pagePaths.newReleases);
   const [refreshing, setRefreshing] = useState(false);
   const [showAllTracks, setShowAllTracks] = useState(false);
+  const [showCharts, setShowCharts] = useState(false);
   const refresh = async () => {
     setRefreshing(true);
     const updated = await attempt(api.refreshNewReleases);
@@ -105,7 +106,17 @@ export function HomePage() {
           )}
         </>
       )}
-      <ChartsSection />
+      <div className="px-4 pt-4">
+        <button type="button" className="flex min-h-12 w-full items-center justify-between rounded-lg bg-raised px-3 text-sm font-semibold transition hover:bg-hover"
+          aria-expanded={showCharts}
+          aria-controls="home-charts" onClick={() => setShowCharts((open) => !open)}>
+          Чарты и жанры
+          <Icon name="down" size={20} className={showCharts ? 'rotate-180' : undefined} />
+        </button>
+      </div>
+      <div id="home-charts" hidden={!showCharts}>
+        {showCharts && <ChartsSection showStatus />}
+      </div>
 
       {res.loading && !d ? (
         <div className="flex justify-center py-10">

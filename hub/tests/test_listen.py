@@ -581,18 +581,61 @@ async def test_full_song_replaces_a_cached_preview_with_the_download_fallback(en
     assert not any(call.request.url.host == "preview.test" for call in env["mock"].calls)
 
 
-async def test_slow_regular_sources_have_a_deadline_before_full_song_fallback(env, monkeypatch):
+@pytest.mark.parametrize("probe", [False, True])
+async def test_slow_sources_share_a_deadline_with_full_song_fallback(env, monkeypatch, probe):
     from app import listen
     from app.services import svc
 
-    # Expire the regular-source budget immediately; no real timer is waited out.
-    monkeypatch.setattr(listen, "SEARCH_TIMEOUT_S", 0)
-    svc.providers["soundcloud"] = FakeProvider("soundcloud", [
-        cand("full", "https://cdn.test/good.mp3", provider="soundcloud"),
-    ], client=env["hm"].client)
-    response = await env["client"].get("/api/listen", params={"ref": "dz:100"})
-    assert response.status_code == 200, response.text
-    assert response.json()["kind"] == "full" and response.json()["provider"] == "soundcloud"
+    monkeypatch.setattr(listen, "SEARCH_TIMEOUT_S", 0.1)
+    started, cancelled = set(), set()
+
+    def slow(provider):
+        async def search(q, limit):
+            started.add(provider)
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.add(provider)
+
+        return search
+
+    monkeypatch.setattr(env["hm"], "search", slow("hitmoz"))
+    monkeypatch.setattr(env["fm"], "search", slow("hitmos_fm"))
+    fallback = FakeProvider("soundcloud", [], client=env["hm"].client)
+
+    async def search_fallback(q, limit):
+        assert started == {"hitmoz", "hitmos_fm"} and not cancelled
+        return [cand("full", "https://cdn.test/good.mp3", provider="soundcloud")]
+
+    monkeypatch.setattr(fallback, "search", search_fallback)
+    svc.providers["soundcloud"] = fallback
+    choice = await asyncio.wait_for(listen.choose("dz:100", background=probe, probe=probe), timeout=1)
+    assert choice.kind == "full" and choice.candidate.provider == "soundcloud"
+    assert cancelled == started
+
+
+@pytest.mark.parametrize("preferred_opens", [False, True])
+async def test_wave_checks_sources_in_order_even_if_the_fallback_answers_first(env, monkeypatch, preferred_opens):
+    from app import listen
+    from app.services import svc
+
+    fallback_answered = asyncio.Event()
+    fallback = FakeProvider("soundcloud", [], client=env["hm"].client)
+
+    async def search_preferred(q, limit):
+        await fallback_answered.wait()
+        path = "good.mp3" if preferred_opens else "dead.mp3"
+        return [cand("preferred", f"https://cdn.test/{path}")]
+
+    async def search_fallback(q, limit):
+        fallback_answered.set()
+        return [cand("fallback", "https://cdn.test/good.mp3", provider="soundcloud")]
+
+    monkeypatch.setattr(env["hm"], "search", search_preferred)
+    monkeypatch.setattr(fallback, "search", search_fallback)
+    svc.providers["soundcloud"] = fallback
+    choice = await asyncio.wait_for(listen.choose("dz:100", background=True, probe=True), timeout=1)
+    assert choice.candidate.provider == ("hitmoz" if preferred_opens else "soundcloud")
 
 
 async def test_optional_name_lookup_cannot_delay_playback(env, monkeypatch):
@@ -929,3 +972,27 @@ async def test_listen_needs_login(env):
     async with app_client(env["app"], login=None) as anon:
         assert (await anon.get("/api/listen", params={"ref": "dz:100"})).status_code == 401
         assert (await anon.get("/api/listen/stream", params={"ref": "dz:100"})).status_code == 401
+
+
+async def test_wave_track_is_ready_before_stream_copy_finishes(monkeypatch, tmp_path):
+    from app import listen
+    from app.net import Priority
+
+    candidate = cand("wave-stream", "https://provider.test/wave-stream")
+    choice = listen.Choice("dz:100", "full", "Кино", "Группа крови", candidate=candidate)
+    copy = listen._Copy(candidate, tmp_path / "stream.mp3", Priority(True), size=500_000)
+
+    async def choose(*_, **kwargs):
+        assert kwargs["full_only"]
+        return choice
+
+    monkeypatch.setattr(listen, "choose", choose)
+    monkeypatch.setattr(listen, "_downloads_only", lambda _: False)
+    monkeypatch.setattr(listen, "_server_copy", lambda *_, **__: copy)
+    check = asyncio.create_task(listen.prepare_wave_file("dz:100"))
+    await asyncio.sleep(0)
+    assert not check.done()
+    copy.have = 32 * 1024
+    await copy.changed()
+    assert await asyncio.wait_for(check, 1)
+    assert not copy.done

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { api, pagePaths } from '../api/client';
-import type { NdAlbumOut, NdArtistOut, NdSongOut, PlaylistPageOut } from '../api/types';
+import type { NdAlbumOut, NdArtistOut, NdLikedOut, NdSongOut, PlaylistPageOut } from '../api/types';
 import { ArtistLikedTracks } from '../components/ArtistLikedTracks';
 import { playAll, TrackRow } from '../components/catalog';
 import { Icon } from '../components/Icon';
@@ -104,7 +104,7 @@ function SongList({ tracks, extra }: { tracks: readonly NdSongOut[]; extra?: (t:
   return (
     <ul>
       {tracks.map((t, i) => (
-        <li key={`${t.ref}:${i}`}>
+        <li key={`${t.ref}:${i}`} className="[content-visibility:auto] [contain-intrinsic-size:auto_64px]">
           <TrackRow track={t} queue={tracks} link={false} showAlbum menuExtra={extra?.(t, i)} />
         </li>
       ))}
@@ -128,7 +128,7 @@ function Hero({ cover, round, title, sub, right }: { cover?: string | null; roun
 // --- pages -------------------------------------------------------------------------------------------------
 
 export function LikedPage() {
-  const res = useAsync((s) => api.ndLiked(s), []);
+  const res = useCachedPage<NdLikedOut>(pagePaths.liked);
   useSmartPage('liked', null);
   useHubEvent('library', () => res.reload(true));
   useHubEvent('import', () => res.reload(true));
@@ -156,9 +156,9 @@ export function LikedPage() {
   return (
     <div>
       <PageHeader title="Понравившиеся" back="/library" sub={res.data ? tracksWord(songs.length) : undefined} right={<IconButton icon="refresh" label="Обновить" onClick={() => res.reload(true)} />} />
-      {res.loading ? (
+      {res.loading && !res.data ? (
         <SkeletonRows />
-      ) : res.error ? (
+      ) : res.error && !res.data ? (
         <ErrorState text={res.error} onRetry={() => res.reload()} />
       ) : !songs.length && !res.data?.albums.length && !res.data?.artists.length ? (
         <Empty icon="heart" title="Пока ничего" text="Ставьте ♥ трекам, альбомам и исполнителям — они соберутся здесь." />

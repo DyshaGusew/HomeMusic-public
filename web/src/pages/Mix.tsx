@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useState } from 'react';
-import { ApiError, api } from '../api/client';
+import { ApiError, api, cachedGet, pagePaths } from '../api/client';
 import type { CatalogArtist, MixMode, MixOut, MixSettingsOut, MixTodayOut, MixTrackOut } from '../api/types';
 import { TrackRow, listenTrack } from '../components/catalog';
 import { Icon } from '../components/Icon';
 import { Button, Cover, ErrorState, IconButton, PageHeader, ProgressBar, Segmented, SkeletonRows, Spinner, cx } from '../components/ui';
 import { fmtLength, plural } from '../lib/format';
-import { useAsync, useDebounced, useInterval } from '../lib/hooks';
+import { useAsync, useCachedPage, useDebounced, useInterval } from '../lib/hooks';
 import { listen } from '../lib/listen';
 import { canPlay, canPlayAll, playList, playTracks } from '../lib/player';
 import { Link, goBack, navigate } from '../lib/router';
@@ -57,7 +57,7 @@ export function MixCover({ tracks, className, large }: { tracks: readonly MixTra
 
 /** Top of the catalog: today's mix, the build under way, or «Что вы слушаете?». */
 export function MixCard() {
-  const res = useAsync((s) => api.mixToday(s), []);
+  const res = useCachedPage<MixTodayOut>(pagePaths.mixToday);
   const today = res.data;
   useInterval(() => res.reload(true), today && (today.building || (today.mix && today.mix.ready < today.mix.total)) ? POLL_MS : null);
   if (!today) return null;
@@ -117,20 +117,27 @@ export function MixCard() {
 
 export function MixPage({ id }: { id: number }) {
   const { me } = useSession();
-  // an unknown mix (an old link) is null: the page goes to today's
-  const res = useAsync((s) => Promise.all([api.mix(id, s).catch((e) => (e instanceof ApiError && e.status === 404 ? null : Promise.reject(e))), api.mixToday(s)]), [id]);
+  const todayRes = useCachedPage<MixTodayOut>(pagePaths.mixToday);
+  const today = todayRes.data;
+  const current = today?.mix?.id === id;
+  const path = pagePaths.mix(id);
+  const detail = useAsync((signal) => cachedGet<MixOut>(path, signal, true).catch((error: unknown) => {
+    if (error instanceof ApiError && error.status === 404) return null;
+    throw error;
+  }), [id], !current, path);
   const [rebuilding, setRebuilding] = useState(false);
   const [modeBusy, setModeBusy] = useState(false);
-  const mix: MixOut | null | undefined = res.data?.[0];
-  const today: MixTodayOut | undefined = res.data?.[1];
+  const mix = current ? today?.mix : detail.data;
   const settings = today?.settings;
   const building = rebuilding || !!today?.building;
-  const current = !!today?.mix && today.mix.id === id;
 
-  useInterval(() => res.reload(true), mix && (building || mix.ready < mix.total) ? (building ? BUILD_POLL_MS : POLL_MS) : null);
+  useInterval(() => {
+    todayRes.reload(true);
+    if (!current) detail.reload(true);
+  }, mix && (building || mix.ready < mix.total) ? (building ? BUILD_POLL_MS : POLL_MS) : null);
   useEffect(() => {
-    if (res.data && !res.data[0] && today?.mix) navigate(`/mix/${today.mix.id}`, { replace: true });
-  }, [res.data, today]);
+    if (!current && detail.data === null && today?.mix) navigate(`/mix/${today.mix.id}`, { replace: true });
+  }, [current, detail.data, today]);
   // a new mix replaced this one: go there
   useEffect(() => {
     if (!rebuilding || !today?.mix || today.mix.id === id) return;
@@ -139,10 +146,13 @@ export function MixPage({ id }: { id: number }) {
     navigate(`/mix/${today.mix.id}`, { replace: true });
   }, [rebuilding, today, id]);
 
-  if (res.loading && !res.data) return <SkeletonRows n={8} />;
-  if (res.error && !res.data) return <ErrorState text={res.error} onRetry={() => res.reload()} />;
-  if (res.data && !mix && !today?.mix) return <ErrorState text="Микс не найден" />;
-  if (!mix || !settings) return null;
+  if (!mix) {
+    if (detail.loading || todayRes.loading) return <SkeletonRows n={8} />;
+    return <ErrorState text={detail.error ?? todayRes.error ?? 'Микс не найден'} onRetry={() => {
+      detail.reload();
+      todayRes.reload();
+    }} />;
+  }
 
   const tracks = mix.tracks;
   const length = tracks.reduce((s, t) => s + (t.duration_s ?? 0), 0);
@@ -167,12 +177,12 @@ export function MixPage({ id }: { id: number }) {
           : () => listen(listenTrack(tracks[0]), tracks.map(listenTrack), context, 'mix_page');
 
   const setMode = async (mode: MixMode) => {
-    if (mode === settings.mode) return;
+    if (!settings || mode === settings.mode) return;
     setModeBusy(true);
     const st = await attempt(() => api.mixSettings({ mode }));
     setModeBusy(false);
     if (!st) return;
-    res.setData((prev) => (prev ? [prev[0], { ...prev[1], settings: st }] : prev));
+    todayRes.setData((prev) => prev ? { ...prev, settings: st } : prev);
     toast(me.is_admin ? 'Режим сменится в следующем миксе — или соберите заново сейчас' : `Режим сменится в следующем миксе, в ${st.mix_hour}:00`, 'success');
   };
 
@@ -181,7 +191,7 @@ export function MixPage({ id }: { id: number }) {
     if (!r) return;
     setRebuilding(true);
     toast(r.queued ? 'Собираем новый микс — пара минут' : 'Микс уже собирается', 'info');
-    res.reload(true);
+    todayRes.reload(true);
   };
 
   return (
@@ -209,13 +219,13 @@ export function MixPage({ id }: { id: number }) {
               <ProgressBar value={mix.total ? mix.ready / mix.total : 0} />
             </div>
           )}
-          {!current && <div className="mt-2 text-xs text-dim">Это прежний микс: сегодня уже собран новый</div>}
+          {today && !current && <div className="mt-2 text-xs text-dim">Это прежний микс: сегодня уже собран новый</div>}
         </div>
       </div>
 
       <div className="px-4 pb-2">{playAll && <Button variant="primary" icon="play" block onClick={playAll}>Слушать всё</Button>}</div>
 
-      {current && <MixModes settings={settings} busy={modeBusy} building={building} isAdmin={me.is_admin} onMode={setMode} onRebuild={rebuild} />}
+      {current && settings && <MixModes settings={settings} busy={modeBusy} building={building} isAdmin={me.is_admin} onMode={setMode} onRebuild={rebuild} />}
 
       <section aria-label="Песни микса" className="pt-2">
         {tracks.map((t) => (

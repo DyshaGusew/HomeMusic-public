@@ -118,6 +118,7 @@ export function artistSeed(t: SeedTrack): WaveSeedIn | null {
 
 const listenTrack = (t: WaveTrackOut): ListenTrack => ({
   ref: t.ref,
+  nd_song_id: t.nd_song_id,
   title: t.title,
   artist: t.artists?.length ? t.artists.join(', ') : t.artist,
   cover_url: t.cover_url,

@@ -15,15 +15,19 @@ from app import listen
 from app.api.library import track_out
 from app.api.schemas import ProviderSearchOut, SearchHistoryIn, SearchHistoryOut, SearchOut, SearchTracksOut
 from app.auth import current_user
+from app.catalog.hitmoz_catalog import track_from_candidate
 from app.catalog.models import CatalogTrack, SearchResults
 from app.config import get_settings
 from app.db import get_session
 from app.events import bus
 from app.library.owned import annotate_albums, annotate_tracks
-from app.matching.normalize import has_cyrillic, normalize_title
+from app.lyrics_search import find as find_lyrics
+from app.matching.normalize import has_cyrillic
 from app.matching.select import rank_candidates
+from app.mixes.resolve import library_track
 from app.models import SearchHistory, Track, User, utcnow
 from app.providers.base import TrackQuery
+from app.search_names import alternatives, name_score, primary_query, words
 from app.services import svc
 
 log = logging.getLogger(__name__)
@@ -78,58 +82,119 @@ async def clear_search_history(user: User = Depends(current_user),
 
 
 async def search_library(s: AsyncSession, q: str, limit: int = 20) -> list[Track]:
-    like = f"%{q}%"
+    if not q:
+        return []
     rows = (
         await s.execute(
             select(Track)
-            .where(or_(Track.title.ilike(like), Track.artist.ilike(like), Track.album.ilike(like)))
+            .where(or_(*(field.icontains(q, autoescape=True) for field in (Track.title, Track.artist, Track.album))))
             .limit(limit)
         )
     ).scalars().all()
+    query = words(q)
     if rows:
-        return list(rows)
-    # SQLite LIKE is case-insensitive only for ASCII: fall back to normalized matching in Python
-    nq = normalize_title(q).text
-    if not nq:
+        return sorted(rows, key=lambda t: -name_score(query, t.title, t.artist, t.album or ""))
+    if not query:
         return []
-    out = []
-    for t in (await s.execute(select(Track))).scalars():
-        hay = normalize_title(f"{t.artist} {t.title} {t.album or ''}").text
-        if all(w in hay for w in nq.split()):
-            out.append(t)
-            if len(out) >= limit:
-                break
-    return out
+    metadata = (await s.execute(select(Track.id, Track.title, Track.artist, Track.album))).all()
+
+    def rank() -> list[int]:
+        scores = [(score, track_id) for track_id, title, artist, album in metadata
+                  if (score := name_score(query, title, artist, album or "")) >= 0.72]
+        return [track_id for _, track_id in sorted(scores, key=lambda row: (-row[0], row[1]))[:limit]]
+
+    ids = await asyncio.to_thread(rank)
+    if not ids:
+        return []
+    found = {track.id: track for track in (await s.scalars(select(Track).where(Track.id.in_(ids))))}
+    return [found[track_id] for track_id in ids if track_id in found]
+
+
+async def _rank_catalog(q: str, primary: str, res: SearchResults) -> None:
+    query = words(q)
+
+    def track_score(track: CatalogTrack) -> float:
+        return name_score(query, track.title, track.artist, *track.artists)
+
+    if query and not (
+        any(track_score(t) >= 0.9 for t in res.tracks) or any(name_score(query, a.name) >= 0.9 for a in res.artists)
+    ):
+        variants = [v for v in alternatives(q) if v.casefold() != primary.casefold()][:2]
+
+        async def suggest(variant: str) -> SearchResults:
+            if svc.deezer is None:
+                return SearchResults()
+            try:
+                async with asyncio.timeout(2):
+                    return await svc.deezer.search(variant, kinds=("artist", "track"), limit=ROW_LIMIT)
+            except Exception:
+                return SearchResults()
+
+        async def hitmoz() -> SearchResults:
+            if not has_cyrillic(q) or "hitmoz" not in get_settings().cfg.sources.ru:
+                return SearchResults()
+            provider = svc.providers.get("hitmoz")
+            catalog = svc.hitmoz_catalog
+            try:
+                async with asyncio.timeout(2):
+                    artists, tracks = await asyncio.gather(
+                        catalog.search_artists(primary) if catalog else asyncio.sleep(0, result=[]),
+                        provider.search(TrackQuery(artist=primary, title=""), limit=ROW_LIMIT)
+                        if provider else asyncio.sleep(0, result=[]),
+                        return_exceptions=True,
+                    )
+                return SearchResults(artists=[] if isinstance(artists, BaseException) else artists,
+                                     tracks=[] if isinstance(tracks, BaseException) else
+                                     [track_from_candidate(c) for c in tracks])
+            except TimeoutError:
+                return SearchResults()
+
+        for result in await asyncio.gather(*(suggest(v) for v in variants), hitmoz()):
+            res.artists.extend(a for a in result.artists if name_score(query, a.name) >= 0.72)
+            res.tracks.extend(t for t in result.tracks if track_score(t) >= 0.72)
+    res.artists = sorted({a.ref: a for a in res.artists}.values(),
+                         key=lambda a: -name_score(query, a.name))[:ROW_LIMIT]
+    res.tracks = sorted(_unique(res.tracks), key=lambda t: -track_score(t))
 
 
 @router.get("", response_model=SearchOut)
-async def search(q: str = Query(min_length=1), user: User = Depends(current_user),
+async def search(q: str = Query(min_length=1, max_length=512), user: User = Depends(current_user),
                  s: AsyncSession = Depends(get_session, scope="function")):
     q = q.strip()
-    out = SearchOut(library=[track_out(t) for t in await search_library(s, q)])
+    out = SearchOut()
+    if not q:
+        return out
+    primary = primary_query(q)
     res: SearchResults | None = None
     if svc.deezer is not None:
-        try:
-            res, (tracks, out.tracks_next) = await asyncio.gather(
-                svc.deezer.search(q, kinds=("artist", "album"), limit=ROW_LIMIT),
-                svc.deezer.search_track_page(q, 0, TRACK_PAGE),
-            )
-            res.tracks = tracks
-        except Exception as e:
-            log.warning("deezer search failed: %r", e)
+        library, (groups, page) = await asyncio.gather(
+            search_library(s, q),
+            asyncio.gather(
+                svc.deezer.search(primary, kinds=("artist", "album"), limit=ROW_LIMIT),
+                svc.deezer.search_track_page(primary, 0, TRACK_PAGE),
+                return_exceptions=True,
+            ),
+        )
+        if isinstance(groups, asyncio.CancelledError) or isinstance(page, asyncio.CancelledError):
+            raise asyncio.CancelledError
+        if isinstance(groups, BaseException) or isinstance(page, BaseException):
+            log.warning("deezer search incomplete: groups=%r, tracks=%r",
+                        groups if isinstance(groups, BaseException) else None,
+                        page if isinstance(page, BaseException) else None)
             out.errors.append("Каталог Deezer недоступен")
-    if ((res is None or not (res.artists or res.tracks)) and has_cyrillic(q)
-            and "hitmoz" in get_settings().cfg.sources.ru and svc.hitmoz_catalog is not None):
-        try:
-            artists = await svc.hitmoz_catalog.search_artists(q)
-            res = SearchResults(artists=artists, albums=res.albums if res else [], tracks=res.tracks if res else [])
-        except Exception as e:
-            log.warning("hitmoz catalog search failed: %r", e)
-            out.errors.append("Каталог hitmoz недоступен")
-    if res is not None:
-        out.artists = res.artists
-        out.albums = await annotate_albums(s, res.albums, user.id)
-        out.tracks = await annotate_tracks(s, _unique(res.tracks), user.id)
+        if not isinstance(groups, BaseException):
+            res = groups
+        if not isinstance(page, BaseException):
+            res = res if res is not None else SearchResults()
+            res.tracks, out.tracks_next = page
+    else:
+        library = await search_library(s, q)
+    out.library = [track_out(t) for t in library]
+    res = res or SearchResults()
+    await _rank_catalog(q, primary, res)
+    out.artists = res.artists
+    out.albums = await annotate_albums(s, res.albums, user.id)
+    out.tracks = await annotate_tracks(s, res.tracks, user.id)
     return out
 
 
@@ -139,15 +204,30 @@ def _unique(tracks: list[CatalogTrack]) -> list[CatalogTrack]:
     return [t for t in tracks if not (t.ref in seen or seen.add(t.ref))]
 
 
+@router.get("/lyrics", response_model=SearchOut)
+async def search_lyrics(q: str = Query(min_length=2, max_length=512), user: User = Depends(current_user),
+                        s: AsyncSession = Depends(get_session, scope="function")):
+    matches = await find_lyrics(s, q)
+    library = [t for t in matches if isinstance(t, Track)]
+    ready = {library_track(t).ref: t for t in library if t.nd_song_id}
+    tracks = [library_track(t) if isinstance(t, Track) else t for t in matches
+              if not isinstance(t, Track) or t.nd_song_id]
+    annotated = await annotate_tracks(s, _unique(tracks), user.id)
+    for t in annotated:
+        if item := ready.get(t.ref):
+            t.nd_song_id, t.library_track_id, t.owned = item.nd_song_id, item.id, True
+    return SearchOut(tracks=annotated, library=[track_out(t) for t in library if not t.nd_song_id])
+
+
 @router.get("/tracks", response_model=SearchTracksOut)
-async def search_tracks(q: str = Query(min_length=1), offset: int = Query(0, ge=0),
+async def search_tracks(q: str = Query(min_length=1, max_length=512), offset: int = Query(0, ge=0),
                         limit: int = Query(TRACK_PAGE, ge=1, le=100), user: User = Depends(current_user),
                         s: AsyncSession = Depends(get_session, scope="function")):
     """More catalog tracks for `/api/search` (Deezer only: the hitmoz fallback has no pages)."""
     if svc.deezer is None:
         return SearchTracksOut()
     try:
-        tracks, nxt = await svc.deezer.search_track_page(q.strip(), offset, limit)
+        tracks, nxt = await svc.deezer.search_track_page(primary_query(q), offset, limit)
     except Exception as e:
         log.warning("deezer search page failed: %r", e)
         raise HTTPException(502, "Каталог Deezer недоступен") from e

@@ -1102,6 +1102,11 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<boolea
     const end = offset + SEARCH_PAGE;
     return send(res, 200, { tracks: all.slice(offset, end), next_offset: end < all.length ? end : null }), true;
   }
+  if (p === '/api/search/lyrics') {
+    const q = (url.searchParams.get('q') ?? '').toLowerCase();
+    const tracks = 'ночной город зажигает фонари'.includes(q) ? [trackOut(0, 1)] : [];
+    return send(res, 200, { library: [], artists: [], albums: [], tracks, tracks_next: null, errors: [] }), true;
+  }
   if (p === '/api/search/providers') {
     const q = url.searchParams.get('q') ?? 'Трек';
     const group = url.searchParams.get('group');

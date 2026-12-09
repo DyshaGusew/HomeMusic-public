@@ -1,6 +1,6 @@
 import { setListeningAccount } from './lib/plays';
-import { useCallback, useEffect, useState, type ReactNode } from 'react';
-import { ApiError, UNAUTHORIZED_EVENT, api, errorMessage, invalidateCache } from './api/client';
+import { Component, lazy, Suspense, useCallback, useEffect, useState, type ReactNode } from 'react';
+import { ApiError, UNAUTHORIZED_EVENT, api, errorMessage, setCacheAccount } from './api/client';
 import type { MeOut } from './api/types';
 import { MiniPlayer, PlayerSpacer } from './components/MiniPlayer';
 import { Overlays } from './components/Overlays';
@@ -14,32 +14,37 @@ import { resetStars } from './lib/stars';
 import { startNotificationWatcher, stopNotificationWatcher } from './lib/notify';
 import { SessionContext } from './lib/session';
 import { matchPath, navigate, useRoute, type Route } from './lib/router';
-import { AdminPage } from './pages/Admin';
-import { AdminUserPage } from './pages/AdminUser';
-import { TasteMatrixPage } from './pages/insights/Matrix';
-import { InsightsOverviewPage } from './pages/insights/Overview';
-import { MixDetailPage, WaveDetailPage } from './pages/insights/Recs';
-import { TrackWeightPage } from './pages/insights/Track';
-import { AlbumPage } from './pages/Album';
-import { ChartPage } from './pages/Chart';
-import { ArtistPage } from './pages/Artist';
-import { AssistantChatsPage, AssistantPage } from './pages/Assistant';
-import { AssistantTaskPage } from './pages/AssistantTask';
-import { DownloadDetailPage } from './pages/DownloadDetail';
-import { DownloadsPage } from './pages/Downloads';
 import { HomePage } from './pages/Home';
-import { ImportItemsPage, ImportPage, ImportsPage } from './pages/Import';
-import { LibraryPage } from './pages/Library';
-import { LibraryAlbumPage } from './pages/LibraryAlbum';
 import { LoginPage } from './pages/Login';
 import { ArtistsPage, LikedPage, NdAlbumPage, NdAlbumsPage, NdArtistPage, PlaylistPage } from './pages/MediaLibrary';
 import { MixPage, TastePage } from './pages/Mix';
-import { MorePage } from './pages/More';
-import { PlayerPage } from './pages/Player';
-import { PlaylistsPage } from './pages/Playlists';
 import { SearchPage, searchTab } from './pages/Search';
-import { SharePage } from './pages/Share';
-import { UploadPage } from './pages/Upload';
+
+const AdminPage = lazy(() => import('./pages/Admin').then((module) => ({ default: module.AdminPage })));
+const AdminUserPage = lazy(() => import('./pages/AdminUser').then((module) => ({ default: module.AdminUserPage })));
+const TasteMatrixPage = lazy(() => import('./pages/insights/Matrix').then((module) => ({ default: module.TasteMatrixPage })));
+const InsightsOverviewPage = lazy(() => import('./pages/insights/Overview').then((module) => ({ default: module.InsightsOverviewPage })));
+const MixDetailPage = lazy(() => import('./pages/insights/Recs').then((module) => ({ default: module.MixDetailPage })));
+const WaveDetailPage = lazy(() => import('./pages/insights/Recs').then((module) => ({ default: module.WaveDetailPage })));
+const TrackWeightPage = lazy(() => import('./pages/insights/Track').then((module) => ({ default: module.TrackWeightPage })));
+const AlbumPage = lazy(() => import('./pages/Album').then((module) => ({ default: module.AlbumPage })));
+const ChartPage = lazy(() => import('./pages/Chart').then((module) => ({ default: module.ChartPage })));
+const ArtistPage = lazy(() => import('./pages/Artist').then((module) => ({ default: module.ArtistPage })));
+const AssistantChatsPage = lazy(() => import('./pages/Assistant').then((module) => ({ default: module.AssistantChatsPage })));
+const AssistantPage = lazy(() => import('./pages/Assistant').then((module) => ({ default: module.AssistantPage })));
+const AssistantTaskPage = lazy(() => import('./pages/AssistantTask').then((module) => ({ default: module.AssistantTaskPage })));
+const DownloadDetailPage = lazy(() => import('./pages/DownloadDetail').then((module) => ({ default: module.DownloadDetailPage })));
+const DownloadsPage = lazy(() => import('./pages/Downloads').then((module) => ({ default: module.DownloadsPage })));
+const ImportItemsPage = lazy(() => import('./pages/Import').then((module) => ({ default: module.ImportItemsPage })));
+const ImportPage = lazy(() => import('./pages/Import').then((module) => ({ default: module.ImportPage })));
+const ImportsPage = lazy(() => import('./pages/Import').then((module) => ({ default: module.ImportsPage })));
+const LibraryPage = lazy(() => import('./pages/Library').then((module) => ({ default: module.LibraryPage })));
+const LibraryAlbumPage = lazy(() => import('./pages/LibraryAlbum').then((module) => ({ default: module.LibraryAlbumPage })));
+const MorePage = lazy(() => import('./pages/More').then((module) => ({ default: module.MorePage })));
+const PlayerPage = lazy(() => import('./pages/Player').then((module) => ({ default: module.PlayerPage })));
+const PlaylistsPage = lazy(() => import('./pages/Playlists').then((module) => ({ default: module.PlaylistsPage })));
+const SharePage = lazy(() => import('./pages/Share').then((module) => ({ default: module.SharePage })));
+const UploadPage = lazy(() => import('./pages/Upload').then((module) => ({ default: module.UploadPage })));
 
 type RouteDef = [pattern: string, tab: Tab | null, render: (p: Record<string, string>, r: Route) => ReactNode];
 
@@ -112,21 +117,40 @@ function resolve(route: Route): { tab: Tab | null; node: ReactNode } | null {
   return null;
 }
 
+class RouteBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render() {
+    return this.state.failed
+      ? <ErrorState text="Не удалось открыть раздел" onRetry={() => window.location.reload()} />
+      : this.props.children;
+  }
+}
+
 export function App() {
   const [me, setMe] = useState<MeOut | null | undefined>(undefined);
   const [bootError, setBootError] = useState<string>();
   const route = useRoute();
 
+  const updateSession = useCallback((user: MeOut | null) => {
+    setCacheAccount(user?.id ?? null);
+    setMe(user);
+  }, []);
+
   const boot = useCallback(() => {
     setBootError(undefined);
     api
       .me()
-      .then(setMe)
+      .then(updateSession)
       .catch((e) => {
-        if (e instanceof ApiError && e.status === 401) setMe(null);
+        if (e instanceof ApiError && e.status === 401) updateSession(null);
         else setBootError(errorMessage(e));
       });
-  }, []);
+  }, [updateSession]);
 
   useEffect(boot, [boot]);
 
@@ -139,12 +163,11 @@ export function App() {
 
   useEffect(() => {
     const onUnauthorized = () => {
-      invalidateCache();
-      setMe(null);
+      updateSession(null);
     };
     window.addEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
     return () => window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized);
-  }, []);
+  }, [updateSession]);
 
   useEffect(() => {
     if (!me) return;
@@ -170,12 +193,11 @@ export function App() {
     } catch {
       /* ignore: we drop the session anyway */
     }
-    invalidateCache();
     stopListening();
     resetStars();
-    setMe(null);
+    updateSession(null);
     navigate(START, { replace: true });
-  }, []);
+  }, [updateSession]);
 
   if (me === undefined) {
     return (
@@ -196,7 +218,7 @@ export function App() {
   if (me === null) {
     return (
       <>
-        <LoginPage onLogin={setMe} />
+        <LoginPage onLogin={updateSession} />
         <Overlays />
       </>
     );
@@ -211,7 +233,11 @@ export function App() {
   return (
     <SessionContext.Provider value={{ me, logout }}>
       <main className={cx('mx-auto min-h-dvh', winter && 'winter', wide ? 'max-w-6xl' : 'max-w-2xl', !fullPlayer && 'pb-[calc(var(--tabbar-h)+16px+env(safe-area-inset-bottom))]')}>
-        {resolved?.node}
+        <RouteBoundary key={route.path}>
+          <Suspense fallback={<div className="flex justify-center py-16" role="status" aria-label="Загрузка"><Spinner /></div>}>
+            {resolved?.node}
+          </Suspense>
+        </RouteBoundary>
         {!fullPlayer && <PlayerSpacer />}
       </main>
       {!fullPlayer && (

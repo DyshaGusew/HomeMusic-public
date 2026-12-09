@@ -1,19 +1,24 @@
 import { useState } from 'react';
-import { api } from '../api/client';
-import type { ChartOut } from '../api/types';
-import { useAsync, useRememberScrollX } from '../lib/hooks';
+import { pagePaths } from '../api/client';
+import type { ChartOut, ChartsOut } from '../api/types';
+import { useCachedPage, useRememberScrollX } from '../lib/hooks';
 import { Link, enc } from '../lib/router';
-import { SectionTitle, cx } from './ui';
+import { ErrorState, Loading, SectionTitle, cx } from './ui';
 
 /** «Чарты и жанры»: the charts of countries (cards with a collage of their first covers, the countries of Europe as
  * chips) and genres (tiles). A tap opens the chart's page (`pages/Chart.tsx`): in its order, shuffled or as a wave.
- * On the Home screen of a browser and above the recent searches (inside the app too). Nothing while it loads. */
-export function ChartsSection() {
-  const res = useAsync((s) => api.charts(s), []);
+ * On the Home screen of a browser and above the recent searches (inside the app too). */
+export function ChartsSection({ showStatus = false }: { showStatus?: boolean }) {
+  const res = useCachedPage<ChartsOut>(pagePaths.charts);
   const [allGenres, setAllGenres] = useState(false);
   const row = useRememberScrollX('charts:main');
   const charts = res.data?.charts ?? [];
-  if (!charts.length) return null;
+  if (!charts.length) {
+    if (!showStatus) return null;
+    if (res.loading) return <Loading text="Загрузка чартов и жанров…" />;
+    if (res.error) return <ErrorState text={res.error} onRetry={() => res.reload()} />;
+    return <p className="px-4 py-4 text-sm text-muted">Чарты и жанры недоступны</p>;
+  }
   const of = (g: ChartOut['group']) => charts.filter((c) => c.group === g);
   const genres = [...of('ru_genres'), ...of('genres')];
   const shown = allGenres ? genres : genres.slice(0, GENRES_SHOWN);

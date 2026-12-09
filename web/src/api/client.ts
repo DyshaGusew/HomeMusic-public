@@ -8,8 +8,6 @@ import type {
   ArtistPageOut,
   AssistantConfirmIn,
   AssistantTaskOut,
-  ChartPageOut,
-  ChartsOut,
   ChatBriefOut,
   ChatConfirmOut,
   ChatMessage,
@@ -33,10 +31,8 @@ import type {
   LoginIn,
   LyricsOut,
   MeOut,
-  MixOut,
   MixSettingsIn,
   MixSettingsOut,
-  MixTodayOut,
   OkOut,
   PlayEventIn,
   PlayEventsOut,
@@ -165,9 +161,47 @@ export async function request<T>(method: string, path: string, opts: RequestOpts
 }
 
 // Short-lived cache for GET pages (back navigation feels instant).
-const cache = new Map<string, { at: number; data: unknown }>();
+type CacheEntry = { at: number; data: unknown };
+const cache = new Map<string, CacheEntry>();
 const CACHE_TTL = 3 * 60 * 1000;
+const DISK_CACHE_TTL = 24 * 60 * 60 * 1000;
+const MAX_DISK_PAGE = 512 * 1024;
+const MAX_MEMORY_PAGES = 80;
 let cacheVersion = 0;
+let cacheAccount: number | null = null;
+
+function diskKey(path: string) {
+  return cacheAccount !== null && startupPages.includes(path) ? `hm-page-v1:${cacheAccount}:${path}` : null;
+}
+
+function removeFromDisk(path: string) {
+  const key = diskKey(path);
+  if (key) try { localStorage.removeItem(key); } catch { /* storage is optional */ }
+}
+
+function putCache(path: string, entry: CacheEntry) {
+  cache.delete(path);
+  cache.set(path, entry);
+  const oldest = cache.keys().next().value;
+  if (cache.size > MAX_MEMORY_PAGES && oldest !== undefined) cache.delete(oldest);
+}
+
+function savePage(path: string, data: unknown) {
+  const entry = { at: Date.now(), data };
+  putCache(path, entry);
+  const key = diskKey(path);
+  if (key) try {
+    const raw = JSON.stringify(entry);
+    if (raw.length <= MAX_DISK_PAGE) localStorage.setItem(key, raw);
+    else localStorage.removeItem(key);
+  } catch { /* the in-memory cache still works */ }
+}
+
+export function setCacheAccount(account: number | null) {
+  if (cacheAccount === account) return;
+  invalidateCache();
+  cacheAccount = account;
+}
 
 export async function cachedGet<T>(path: string, signal?: AbortSignal, fresh = false): Promise<T> {
   const hit = cache.get(path);
@@ -175,22 +209,35 @@ export async function cachedGet<T>(path: string, signal?: AbortSignal, fresh = f
   const version = cacheVersion;
   try {
     const data = await request<T>('GET', path, { signal });
-    if (!signal?.aborted && version === cacheVersion) cache.set(path, { at: Date.now(), data });
+    if (!signal?.aborted && version === cacheVersion) savePage(path, data);
     return data;
   } catch (e) {
-    if (version === cacheVersion && e instanceof ApiError && [401, 403, 404].includes(e.status)) cache.delete(path);
+    if (version === cacheVersion && e instanceof ApiError && [401, 403, 404].includes(e.status)) {
+      cache.delete(path);
+      removeFromDisk(path);
+    }
     throw e;
   }
 }
 
 export function peekCache<T>(path: string, allowStale = false): T | undefined {
-  const hit = cache.get(path);
+  let hit = cache.get(path);
+  const key = !hit && allowStale && diskKey(path);
+  if (key) try {
+    const raw = localStorage.getItem(key);
+    const saved = raw && raw.length <= MAX_DISK_PAGE ? JSON.parse(raw) as CacheEntry : null;
+    if (saved && Number.isFinite(saved.at) && Date.now() - saved.at < DISK_CACHE_TTL && saved.data !== undefined) {
+      putCache(path, saved);
+      hit = saved;
+    }
+  } catch { /* wait for the fresh response */ }
   return hit && (allowStale || Date.now() - hit.at < CACHE_TTL) ? (hit.data as T) : undefined;
 }
 
 export function invalidateCache(prefix = '') {
   cacheVersion++;
   for (const key of cache.keys()) if (key.startsWith(prefix)) cache.delete(key);
+  for (const path of startupPages) if (path.startsWith(prefix)) removeFromDisk(path);
 }
 
 /** multipart POST via XMLHttpRequest to get upload progress (0..1). */
@@ -243,10 +290,16 @@ const enc = encodeURIComponent;
 
 export const pagePaths = {
   home: '/api/nd/home',
+  liked: '/api/nd/liked',
   newReleases: '/api/catalog/new-releases',
+  mixToday: '/api/mixes/today',
+  mix: (id: number) => `/api/mixes/${id}`,
+  charts: '/api/charts',
+  chart: (id: string) => `/api/charts/${enc(id)}`,
   playlists: '/api/playlists',
   playlist: (id: string) => `/api/playlists/${enc(id)}`,
 };
+const startupPages = [pagePaths.home, pagePaths.liked, pagePaths.newReleases, pagePaths.mixToday, pagePaths.playlists];
 
 async function playlistMutation<T>(result: Promise<T>): Promise<T> {
   const data = await result;
@@ -279,6 +332,7 @@ export const api = {
 
   // search / catalog
   search: (q: string, signal?: AbortSignal) => cachedGet<SearchOut>(withQuery('/api/search', { q }), signal),
+  searchLyrics: (q: string, signal?: AbortSignal) => cachedGet<SearchOut>(withQuery('/api/search/lyrics', { q }), signal),
   searchHistory: (signal?: AbortSignal) => request<SearchHistoryOut>('GET', '/api/search/history', { signal }),
   rememberSearch: (query: string) => request<OkOut>('POST', '/api/search/history', { json: { query } }),
   clearSearchHistory: () => request<OkOut>('DELETE', '/api/search/history'),
@@ -297,15 +351,11 @@ export const api = {
   refreshNewReleases: async () => {
     const version = cacheVersion;
     const data = await request<NewReleasesOut>('POST', `${pagePaths.newReleases}/refresh`);
-    if (version === cacheVersion) cache.set(pagePaths.newReleases, { at: Date.now(), data });
+    if (version === cacheVersion) savePage(pagePaths.newReleases, data);
     return data;
   },
   artistReleases: (name: string, signal?: AbortSignal) =>
     request<AlbumOut[]>('GET', withQuery('/api/catalog/new-releases/artist', { name }), { signal }),
-
-  // «Чарты и жанры»: the list (covers of the charts made already) and a chart (the first request may take a minute)
-  charts: (signal?: AbortSignal) => request<ChartsOut>('GET', '/api/charts', { signal }),
-  chart: (id: string, signal?: AbortSignal) => request<ChartPageOut>('GET', `/api/charts/${enc(id)}`, { signal }),
 
   // listening before download: picks the file (may take seconds), `stream_url` plays it
   /** `ahead`: the track plays next — the Hub also downloads its file now, so the switch to it starts at once. */
@@ -358,8 +408,6 @@ export const api = {
     request<{ removed: number }>('DELETE', withQuery('/api/dislikes', q)),
 
   // «Микс дня» and the taste onboarding
-  mixToday: (signal?: AbortSignal) => request<MixTodayOut>('GET', '/api/mixes/today', { signal }),
-  mix: (id: number, signal?: AbortSignal) => request<MixOut>('GET', `/api/mixes/${id}`, { signal }),
   mixSettings: (body: MixSettingsIn) => request<MixSettingsOut>('PUT', '/api/mixes/settings', { json: body }),
   rebuildMix: () => request<{ queued: boolean }>('POST', '/api/mixes/rebuild', { json: {} }),
   tasteOnboarding: (q?: string, signal?: AbortSignal) =>
@@ -404,7 +452,6 @@ export const api = {
 
   // the Navidrome library (a browser shows it; the app has it natively)
   ndHome: (signal?: AbortSignal) => request<NdHomeOut>('GET', pagePaths.home, { signal }),
-  ndLiked: (signal?: AbortSignal) => request<NdLikedOut>('GET', '/api/nd/liked', { signal }),
   artistLiked: (name: string, ids: { artist_ref?: string; nd_artist_id?: string }, signal?: AbortSignal) =>
     request<NdLikedOut>('GET', withQuery('/api/nd/liked', { artist_name: name, ...ids }), { signal }),
   ndArtists: (signal?: AbortSignal) => cachedGet<NdArtistOut[]>('/api/nd/artists', signal),

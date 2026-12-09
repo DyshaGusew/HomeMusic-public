@@ -141,6 +141,8 @@ async def test_the_api_lists_the_charts_and_gives_a_chart_with_its_places(env) -
 
 
 async def test_a_wave_by_a_chart_starts_from_its_top_places(env, monkeypatch) -> None:
+    from app import listen
+
     dz: Deezer = env["deezer"]
     dz.playlists[1313621735] = [tr(n) for n in range(1, 31)]
     radios: list[list[str]] = []
@@ -154,6 +156,11 @@ async def test_a_wave_by_a_chart_starts_from_its_top_places(env, monkeypatch) ->
         return {"ytm_radio": nothing, "yandex_similar": nothing}
 
     monkeypatch.setattr(build, "generators", gens)
+
+    async def playable(_: str) -> bool:
+        return True
+
+    monkeypatch.setattr(listen, "prepare_wave_file", playable)
     r = await env["client"].post("/api/wave/start", json={"seed": {"chart": "us"}, "origin": "chart_page"})
     assert r.status_code == 200, r.text
     w = r.json()

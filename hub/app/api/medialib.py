@@ -10,8 +10,8 @@ from datetime import datetime
 from urllib.parse import quote
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.responses import Response
+from fastapi import APIRouter, Depends, HTTPException, Path, Query
+from fastapi.responses import FileResponse, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -19,6 +19,7 @@ from app.api.schemas import NdAlbumOut, NdArtistOut, NdArtistPageOut, NdHomeOut,
 from app.auth import current_user, user_navidrome
 from app.db import get_session
 from app.library.navidrome import NavidromeClient, SubsonicError
+from app.liked_artwork import FULL_SIZE, THUMBNAIL, apply_saved_artwork, artwork_path
 from app.matching.normalize import normalize_artist, to_latin
 from app.mixes.resolve import library_track
 from app.mixes.taste import artist_key
@@ -152,11 +153,28 @@ async def artist(artist_id: str, user: User = Depends(current_user)):
 @router.get("/liked", response_model=NdLikedOut)
 async def liked(artist_name: str | None = None, artist_ref: str | None = None, nd_artist_id: str | None = None,
                 user: User = Depends(current_user), s: AsyncSession = Depends(get_session, scope="function")):
+    result = await load_liked(user, s, artist_name=artist_name, artist_ref=artist_ref, nd_artist_id=nd_artist_id)
+    await apply_saved_artwork(user.id, result.songs)
+    return result
+
+
+async def load_liked(user: User, s: AsyncSession, *, artist_name: str | None = None, artist_ref: str | None = None,
+                     nd_artist_id: str | None = None) -> NdLikedOut:
     from app.favorites import parse_time, snapshot
     from app.imports.apply import _user_likes
 
-    body = await nd_call(user, lambda nd: nd.get_starred2())
-    states = await snapshot(s, user.id)
+    async def load_decisions():
+        states = await snapshot(s, user.id)
+        imports = (await s.scalars(_user_likes(user.id).where(ImportItem.status.in_(("waiting", "queued"))))).all()
+        return states, imports
+
+    body, local = await asyncio.gather(nd_call(user, lambda nd: nd.get_starred2()),
+                                       load_decisions(), return_exceptions=True)
+    if isinstance(body, BaseException):
+        raise body
+    if isinstance(local, BaseException):
+        raise local
+    states, imports = local
     decisions = {(st.target_type, alias): st for st in states.values() for alias in st.aliases}
 
     def state(typ, *, ref=None, nd_id=None):
@@ -174,7 +192,7 @@ async def liked(artist_name: str | None = None, artist_ref: str | None = None, n
         ranked.append((st.since if st else parse_time(obj.get("starred")), song))
 
     pending = {}
-    for item in (await s.execute(_user_likes(user.id).where(ImportItem.status.in_(("waiting", "queued"))))).scalars():
+    for item in imports:
         st = state("track", ref=item.ref)
         if st is None:
             pending.setdefault(item.ref, (item.raw_json or {}, None, None, []))
@@ -186,6 +204,8 @@ async def liked(artist_name: str | None = None, artist_ref: str | None = None, n
 
     # Read stored metadata in batches. Listing likes must never depend on a catalog
     # request or start a download; old likes can recover names from playback caches.
+    pending = {ref: values for ref, values in pending.items()
+               if not seen.intersection({f"ref:{ref}", f"nd:{values[2]}", *values[3]})}
     cache_keys = {key for ref in pending for key in (f"listen:{ref}", f"mix:track:{ref}",
                   f"dz:track:{ref[3:]}" if ref.startswith("dz:") else "") if key}
     cached = {}
@@ -232,6 +252,17 @@ async def liked(artist_name: str | None = None, artist_ref: str | None = None, n
                       albums=[album_out(a) for a in sorted(body.get("album") or [], key=lambda x: x.get("starred") or "", reverse=True)
                               if visible("album", a)],
                       artists=[artist_out(a) for a in body.get("artist") or [] if visible("artist", a)])
+
+
+@router.get("/liked-cover/{key}/{size}")
+async def liked_cover(key: str = Path(pattern=r"^[a-f0-9]{64}$"), size: int = Path(),
+                      user: User = Depends(current_user)):
+    if size in (THUMBNAIL, FULL_SIZE):
+        path = artwork_path(user.id, key, size)
+        if await asyncio.to_thread(path.is_file):
+            return FileResponse(path, media_type="image/jpeg",
+                                headers={"Cache-Control": "private, max-age=604800", "Vary": "Cookie"})
+    raise HTTPException(404, "Нет обложки")
 
 
 @router.get("/cover/{cover_id}")

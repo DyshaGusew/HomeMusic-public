@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type CSSProperties } from 'react';
+import { useState } from 'react';
 import { Icon } from '../components/Icon';
 import { DislikeButton } from '../components/DislikeButton';
 import { LikeButton } from '../components/LikeButton';
@@ -17,12 +17,12 @@ import {
   playQueueAt,
   prev,
   removeFromQueue,
-  seek,
   toggle,
   useListen,
   type ListenTrack,
 } from '../lib/listen';
 import { Link, enc, goBack } from '../lib/router';
+import { useSeekBar } from '../lib/seekBar';
 import { addRec, hideRec } from '../lib/smartShuffle';
 import { canWave, seedKey, startWave, trackSeed, useWave } from '../lib/wave';
 
@@ -31,11 +31,9 @@ import { canWave, seedKey, startWave, trackSeed, useWave } from '../lib/wave';
  * player is the app's own. */
 export function PlayerPage() {
   const track = useListen((s) => s.track);
-  const phase = useListen((s) => s.phase);
+  const { duration, phase, shownPos, inputProps } = useSeekBar(track?.ref);
   const info = useListen((s) => s.info);
   const error = useListen((s) => s.error);
-  const position = useListen((s) => s.position);
-  const duration = useListen((s) => s.duration);
   const shuffle = useListen((s) => s.shuffle);
   const smart = useListen((s) => s.smart);
   const repeat = useListen((s) => s.repeat);
@@ -45,7 +43,6 @@ export function PlayerPage() {
   const dl = useListen((s) => (s.track ? s.downloads.get(s.track.ref) : undefined));
   const canNext = useListen((s) => hasNext(s) || (s.repeat === 'all' && !s.context.startsWith('wave:')));
   const canPrev = useListen(hasPrev);
-  const [scrub, setScrub] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [lyricsOpen, setLyricsOpen] = useState(false);
   const { starting, title: waveTitle } = useWave();
@@ -65,12 +62,6 @@ export function PlayerPage() {
   const playing = phase === 'playing' || waiting;
   const owned = info?.kind === 'library';
   const source = info?.kind === 'full' ? providerLabel(info.provider) : owned ? 'из библиотеки' : info?.kind === 'preview' ? 'превью 30 сек' : null;
-  const shownPos = scrub ?? Math.min(position, duration || position);
-  const pct = duration ? Math.min(100, (shownPos / duration) * 100) : 0;
-  const commit = () => {
-    if (scrub !== null) seek(scrub);
-    setScrub(null);
-  };
   const download = async () => {
     setBusy(true);
     await downloadRef(track.ref);
@@ -137,21 +128,7 @@ export function PlayerPage() {
       )}
 
       <div className="px-6 pt-4">
-        <input
-          type="range"
-          className="hm-range w-full"
-          aria-label="Перемотка"
-          min={0}
-          max={Math.max(1, Math.round(duration))}
-          step={1}
-          value={Math.round(shownPos)}
-          disabled={!duration || phase === 'resolving' || phase === 'error'}
-          style={{ '--p': `${pct}%` } as CSSProperties}
-          onChange={(e) => setScrub(Number(e.target.value))}
-          onPointerUp={commit}
-          onKeyUp={commit}
-          onBlur={commit}
-        />
+        <input key={track.ref} className="hm-range w-full touch-none" {...inputProps} />
         <div className="flex justify-between pt-1 text-xs tabular-nums text-muted">
           <span>{fmtDuration(shownPos) || '0:00'}</span>
           <span className={cx('truncate px-2', phase === 'error' && 'text-danger')}>
@@ -226,12 +203,7 @@ function contextLabel(context: string, waveTitle: string | null): string {
 }
 
 function Queue({ queue, index, onWave }: { queue: readonly ListenTrack[]; index: number; onWave: boolean }) {
-  const current = useRef<HTMLLIElement>(null);
   const upcoming = queue.length - index - 1;
-  // the current track's row in view once, not on every change of the queue
-  useEffect(() => {
-    current.current?.scrollIntoView({ block: 'nearest' });
-  }, []);
 
   return (
     <section aria-label="Очередь" className="mt-6 flex-1 rounded-t-2xl bg-surface pb-[calc(16px+env(safe-area-inset-bottom))]">
@@ -243,7 +215,6 @@ function Queue({ queue, index, onWave }: { queue: readonly ListenTrack[]; index:
         {queue.map((t, i) => (
           <li
             key={`${t.ref}:${i}`}
-            ref={i === index ? current : undefined}
             className={cx('flex min-h-14 items-center gap-3 pl-4 pr-1', i < index && 'opacity-50', i === index && 'bg-fg/5')}
           >
             <button type="button" onClick={() => playQueueAt(i)} className="flex min-w-0 flex-1 items-center gap-3 py-1.5 text-left" aria-label={`Слушать «${t.title}»`}>

@@ -243,9 +243,14 @@ async def env(hub_env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     from app.main import create_app
     from app.services import svc
 
-    prefetched: list[list[str]] = []
+    checked: list[str] = []
     warmed: list[list[str]] = []
-    monkeypatch.setattr(listen, "prefetch", lambda uid, refs: prefetched.append(list(refs)) or len(refs))
+
+    async def prepare(ref: str) -> bool:
+        checked.append(ref)
+        return True
+
+    monkeypatch.setattr(listen, "prepare_wave_file", prepare)
     monkeypatch.setattr(listen, "warm_light", lambda refs: warmed.append(list(refs)))
     nd = ND()
     app = create_app()
@@ -254,7 +259,7 @@ async def env(hub_env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         with respx.mock(assert_all_called=False) as mock:
             mock.route(host="navidrome.test").mock(side_effect=nd.handler)
             async with app_client(app) as client:
-                yield {"client": client, "nd": nd, "admin": await user_id("admin"), "prefetched": prefetched, "warmed": warmed}
+                yield {"client": client, "nd": nd, "admin": await user_id("admin"), "checked": checked, "warmed": warmed}
 
 
 def fake_sources(monkeypatch: pytest.MonkeyPatch, tracks: list[CatalogTrack],
@@ -285,6 +290,26 @@ def ev(kind: str, ref: str, position: float | None = None) -> dict[str, Any]:
             "position_s": position, "duration_s": 200, "client": "pwa"}
 
 
+async def test_wave_replaces_unavailable_files_before_returning_queue(env, monkeypatch) -> None:
+    from app import listen
+
+    await history(env["admin"])
+    fake_sources(monkeypatch, [tr(5000 + i) for i in range(30)])
+    unavailable = set()
+
+    async def prepare(ref: str) -> bool:
+        if not unavailable:
+            unavailable.add(ref)
+        return ref not in unavailable
+
+    monkeypatch.setattr(listen, "prepare_wave_file", prepare)
+    response = await env["client"].post("/api/wave/start", json={})
+    assert response.status_code == 200, response.text
+    tracks = response.json()["tracks"]
+    assert unavailable and len(tracks) == 5
+    assert unavailable.isdisjoint(t["ref"] for t in tracks)
+
+
 async def test_nothing_to_start_from(env) -> None:
     r = await env["client"].post("/api/wave/start", json={})
 
@@ -306,9 +331,9 @@ async def test_a_wave_hands_out_five_and_learns_from_what_was_played(env, monkey
     sid, tracks = w["session_id"], w["tracks"]
     assert w["title"] == "Моя волна" and len(tracks) == 5 and seen["seed"] == [None]
     assert len({t["artist"] for t in tracks}) == 5
-    assert env["prefetched"][-1] == [t["ref"] for t in tracks if not t["owned"]]  # files picked ahead
+    assert {t["ref"] for t in tracks} <= set(env["checked"])
     # their light copies (app.light) are made ahead too: a library song by its id, the others by their refs
-    assert len(env["warmed"][-1]) == 5 and set(env["prefetched"][-1]) <= set(env["warmed"][-1])
+    assert env["warmed"][-1] == [f'nd:{t["nd_song_id"]}' if t["nd_song_id"] else t["ref"] for t in tracks]
 
     first = tracks[0]
     r = await c.post(f"/api/wave/{sid}/next", json={
@@ -422,7 +447,7 @@ async def test_a_wave_by_search_file_keeps_the_file_and_continues_after_restart(
     assert (first["ref"], first["source"], first["artist"], first["title"]) == (
         ref, "file", "Travis Scott", "Serenade")
     assert first["cover_url"] == file.cover_url and first["generator"] == "seed"
-    assert seen["seed"] == [ref] and ref in env["prefetched"][-1]
+    assert seen["seed"] == [ref] and ref in env["checked"]
     await wave.reset()
     response = await c.post(f"/api/wave/{out['session_id']}/next", json={
         "played": [ev("start", ref)], "queued": [t["ref"] for t in out["tracks"][1:]]})

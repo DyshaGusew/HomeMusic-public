@@ -17,6 +17,14 @@ from app.logging_setup import setup_logging
 log = logging.getLogger("app")
 
 
+class BuiltAssets(StaticFiles):
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        if response.status_code in (200, 206, 304):
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        return response
+
+
 def _import_handlers() -> None:
     # registering job handlers is a side effect of importing these modules
     import app.imports.core
@@ -42,6 +50,8 @@ async def lifespan(app: FastAPI):
     from app.housekeeping import scheduler_loop
     from app.jobs.downloads import playlist_adds_loop
     from app.jobs.queue import WorkerPool, recover_stale
+    from app.liked_artwork import liked_artwork_loop
+    from app.lyrics_search import index_loop
     from app.mixes import smart, wave
     from app.mixes.core import schedule_loop
     from app.new_releases import nightly_loop
@@ -67,6 +77,8 @@ async def lifespan(app: FastAPI):
         tasks.append(asyncio.create_task(playlist_adds_loop(), name="playlist-adds"))
         tasks.append(asyncio.create_task(charts.charts_loop(), name="charts"))
         tasks.append(asyncio.create_task(nightly_loop(), name="new-releases"))
+        tasks.append(asyncio.create_task(liked_artwork_loop(), name="liked-artwork"))
+        tasks.append(asyncio.create_task(index_loop(), name="lyrics-index"))
     log.info("hub started")
     try:
         yield
@@ -126,7 +138,7 @@ def create_app() -> FastAPI:
     static = get_settings().static_dir
     if (static / "index.html").is_file():
         if (static / "assets").is_dir():
-            app.mount("/assets", StaticFiles(directory=static / "assets"), name="assets")
+            app.mount("/assets", BuiltAssets(directory=static / "assets"), name="assets")
 
         @app.get("/{path:path}", include_in_schema=False)
         async def spa(path: str):

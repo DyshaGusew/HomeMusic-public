@@ -63,10 +63,10 @@ from app.jobs.downloads import (
     search_provider,
 )
 from app.library.owned import find_existing
-from app.models import Track
 from app.matching.select import rank_candidates
+from app.models import Track
 from app.net import Priority, in_background, make_client, priority_context
-from app.providers.base import FILE_REF, Candidate, StreamSource, TrackQuery, file_ref
+from app.providers.base import FILE_REF, Candidate, Provider, StreamSource, TrackQuery, file_ref
 from app.services import svc
 
 log = logging.getLogger(__name__)
@@ -364,11 +364,29 @@ async def _light_source(c: Choice) -> tuple[Path, str] | None:
     if c.kind != "full":
         return None
     if _downloads_only(c):
-        await _predownload(c)
+        await _predownload(c, background=True)
         return (c.local, _file_ident(c)) if c.local is not None else None
     cp = _server_copy(c, background=True)
     await cp.until(cp.settled)
     return (cp.path, _file_ident(c)) if cp.done else None
+
+
+async def prepare_wave_file(ref: str) -> bool:
+    """Wait for playable bytes from a full source, or a complete file for download-only sources."""
+    try:
+        choice = await choose(ref, full_only=True, probe=False)
+        if choice.kind == "library":
+            return choice.path is not None
+        if choice.kind != "full":
+            return False
+        if _downloads_only(choice):
+            return await _light_source(choice) is not None
+        copy = _server_copy(choice, background=True)
+        await copy.until(lambda: copy.settled() or (copy.size is not None and copy.have >= min(copy.size, 32 * 1024)))
+        return copy.have > 0 and copy.failed is None
+    except Exception as exc:
+        log.info("listen %s: wave file unavailable: %r", ref, exc)
+        return False
 
 
 def warm_light(refs: list[str]) -> None:
@@ -768,33 +786,16 @@ async def _resolve_deezer(ref: str, id_: str, probe: bool, *, full_only: bool = 
     except TimeoutError:
         from app.catalog.yandex import cis_release
         pq = q.model_copy(update={"lang": "ru"}) if cis_release(meta.get("upc"), q.isrc) else q
-    providers = svc.provider_order(pq)
 
     def full(cands: list[Candidate]) -> Choice:
         return Choice(ref, "full", q.artist, q.title, q.duration_s or cands[0].duration_s, candidate=cands[0],
                       alternates=cands[1:], query=query, pquery=pq.model_dump(), verified=cands[0].enriched)
 
     trouble: list[str] = []  # sources that failed, files that didn't open: "not found" may not be true
-    if probe:
-        for p in providers:
-            if cands := await _search(ref, p, pq, trouble):
-                choice = full(cands)
-                if await _opens_bounded(choice):
-                    return choice
-                trouble.append(f"{p.name}: файлы не открываются")
-    elif cands := await _search_all(ref, providers, pq, trouble):
-        return full(cands)
-
-    # A failed regular source must not silently turn a full-song request into a short preview.
-    regular = {p.name for p in providers}
-    for p in svc.provider_order(pq, for_download=True):
-        if p.name in regular:
-            continue
-        if cands := await _search(ref, p, pq, trouble, timeout_s=FALLBACK_TIMEOUT_S):
-            choice = full(cands)
-            if not probe or await _opens_bounded(choice):
-                return choice
-            trouble.append(f"{p.name}: файлы не открываются")
+    # This order includes the full-file fallback after the regular sources.
+    providers = svc.provider_order(pq, for_download=True)
+    if choice := await _search_sources(ref, providers, pq, trouble, full, probe=probe):
+        return choice
 
     # A queued heart may have finished importing while these sources were being searched.
     path, nd_song_id = await _library_file(query)
@@ -810,8 +811,7 @@ async def _resolve_deezer(ref: str, id_: str, probe: bool, *, full_only: bool = 
 
 META_TIMEOUT_S = 1.5
 NAME_TIMEOUT_S = 3.0
-SEARCH_TIMEOUT_S = 6.0
-FALLBACK_TIMEOUT_S = 8.0
+SEARCH_TIMEOUT_S = 5.0
 # A YouTube file takes ~8 s to extract, then its URL may wait for an ad before the video (`ytdlp.MAX_AD_WAIT_S`)
 OPEN_TIMEOUT_S = 25.0
 
@@ -823,29 +823,52 @@ async def _opens_bounded(choice: Choice) -> bool:
         return False
 
 
-async def _search(ref: str, p, pq: TrackQuery, trouble: list[str], *, timeout_s: float | None = None) -> list[Candidate]:
-    try:
-        cands, err = await asyncio.wait_for(search_provider(p, pq, 0, limit=SEARCH_LIMIT, enrich_top_n=0),
-                                          SEARCH_TIMEOUT_S if timeout_s is None else timeout_s)
-    except TimeoutError:
-        cands, err = [], f"{p.name}: превышено время ожидания поиска"
+async def _search(ref: str, p: Provider, pq: TrackQuery, trouble: list[str]) -> list[Candidate]:
+    cands, err = await search_provider(p, pq, 0, limit=SEARCH_LIMIT, enrich_top_n=0)
     if err:
         log.info("listen %s: %s", ref, err)
         trouble.append(err)
     return cands[:MAX_TRIES_PER_PROVIDER]
 
 
-async def _search_all(ref: str, providers: list, pq: TrackQuery, trouble: list[str]) -> list[Candidate]:
-    """All sources at once; the first in source order that has the track wins (the rest are cancelled)."""
-    tasks = [asyncio.create_task(_search(ref, p, pq, trouble)) for p in providers]
+async def _search_sources(
+    ref: str, providers: list[Provider], pq: TrackQuery, trouble: list[str],
+    full: Callable[[list[Candidate]], Choice], *, probe: bool,
+) -> Choice | None:
+    """Search all sources within one deadline; check the results in configured order."""
+    loop = asyncio.get_running_loop()
+    deadline: asyncio.Future[set[asyncio.Task]] = loop.create_future()
+    searches = [(p, _spawn(_search(ref, p, pq, trouble))) for p in providers]
+
+    def expire() -> None:
+        expired = set()
+        for provider, task in searches:
+            if not task.done():
+                expired.add(task)
+                err = f"{provider.name}: превышено время ожидания поиска"
+                log.info("listen %s: %s", ref, err)
+                trouble.append(err)
+                task.cancel()
+        deadline.set_result(expired)
+
+    timer = loop.call_later(SEARCH_TIMEOUT_S, expire)
     try:
-        for t in tasks:
-            if cands := await t:
-                return cands
-        return []
+        for provider, task in searches:
+            await asyncio.wait((task, deadline), return_when=asyncio.FIRST_COMPLETED)
+            if deadline.done() and task in deadline.result():
+                continue
+            if cands := task.result():
+                choice = full(cands)
+                if not probe or await _opens_bounded(choice):
+                    return choice
+                trouble.append(f"{provider.name}: файлы не открываются")
+        return None
     finally:
-        for t in tasks:
-            t.cancel()
+        timer.cancel()
+        if not deadline.done():
+            for _, task in searches:
+                if not task.done():
+                    task.cancel()
 
 
 async def _resolve_hitmoz(ref: str, id_: str, probe: bool) -> Choice:
