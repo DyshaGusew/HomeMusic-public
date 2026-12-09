@@ -102,6 +102,19 @@
             </LinearLayout>
 
             <ImageButton
+                android:id="@+id/homemusic_mix_shuffle"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
+                android:layout_gravity="top|end"
+                android:layout_marginTop="4dp"
+                android:layout_marginEnd="52dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/homemusic_mix_shuffle"
+                android:src="@drawable/ic_shuffle"
+                android:visibility="gone"
+                app:tint="?attr/colorOnSurface" />
+
+            <ImageButton
                 android:id="@+id/homemusic_mix_play"
                 android:layout_width="48dp"
                 android:layout_height="48dp"

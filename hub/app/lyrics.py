@@ -15,11 +15,9 @@ from mutagen.id3 import ID3
 from sqlalchemy import select
 
 from app.api.schemas import LyricsLine, LyricsOut
-from app.catalog.cache import cache_get, cached
-from app.catalog.models import CatalogTrack
+from app.catalog.cache import cached
 from app.config import get_settings
 from app.db import session_scope
-from app.lyrics_search import remember
 from app.matching.normalize import normalize_artist, normalize_title, version_kind
 from app.models import Track
 from app.net import WindowLimiter, make_client
@@ -178,22 +176,8 @@ async def lookup(ref: str | None, song_id: str | None, artist: str, title: str,
     if track:
         root = get_settings().library_dir.resolve()
         if local := await asyncio.to_thread(local_lyrics, track.path, root):
-            await remember(local, track_id=track.id)
             return local
         artist, title, album, duration = track.artist, track.title, track.album, track.duration_s or duration
     if not artist.strip() or not title.strip():
         return None
-    result = await _remote(artist.strip(), title.strip(), album, round(duration) if duration else None)
-    if result and track:
-        await remember(result, track_id=track.id)
-    elif result and ref and ref.startswith("dz:"):
-        # The request's artist/title are user input. Match them to a trusted catalog record before indexing.
-        track_id = ref[3:]
-        known = await cache_get(f"dz:track:{track_id}") or await cache_get(f"mix:track:{ref}")
-        if known and known.get("ref") == ref and known.get("source") == "dz":
-            t = CatalogTrack.model_validate(known)
-            if (normalize_artist(t.artist).latin == normalize_artist(artist).latin
-                    and normalize_title(t.title).latin == normalize_title(title).latin
-                    and version_kind(normalize_title(t.title).version) == version_kind(normalize_title(title).version)):
-                await remember(result, catalog=t)
-    return result
+    return await _remote(artist.strip(), title.strip(), album, round(duration) if duration else None)

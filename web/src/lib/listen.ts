@@ -45,6 +45,7 @@ export interface ListenTrack {
   isrc?: string;
   year?: number;
   duration_s?: number | null;
+  waveFingerprint?: string | null;
 }
 
 /** off; all: the queue starts over after its end; one: the track plays again. */
@@ -137,7 +138,7 @@ function set(patch: Partial<ListenState>) {
   for (const fn of subscribers) fn();
 }
 
-function subscribe(fn: () => void) {
+export function subscribeListen(fn: () => void) {
   subscribers.add(fn);
   return () => {
     subscribers.delete(fn);
@@ -151,7 +152,7 @@ export const getListenState = (): ListenState => state;
 
 /** A slice of the listening state; `select` must return a primitive or a stored object (not a new one). */
 export function useListen<T>(select: (s: ListenState) => T): T {
-  return useSyncExternalStore(subscribe, () => select(state));
+  return useSyncExternalStore(subscribeListen, () => select(state));
 }
 
 let audio: HTMLAudioElement | null = null;
@@ -618,8 +619,10 @@ export function touchTrack(ref: string) {
 
 /** Tap on a catalog track: starts it (with `queue`, the list it belongs to, playing on after it), or
  * pauses/resumes it if it is the current one. `origin` — where the list was launched (by default by `context`). */
-export function listen(track: ListenTrack, queue?: readonly ListenTrack[], context?: string, origin?: LaunchOrigin) {
+export function listen(track: ListenTrack, queue?: readonly ListenTrack[], context?: string, origin?: LaunchOrigin,
+                       opts?: { shuffle?: boolean }) {
   if (state.track?.ref === track.ref && state.phase !== 'error') return toggle();
+  if (opts?.shuffle !== undefined) setModes({ shuffle: opts.shuffle });
   startList(track, queue, context, origin);
 }
 
@@ -824,7 +827,7 @@ export function registerSmart(hooks: SmartHooks) {
 
 /** The smart shuffle chosen (the last choice of the button); `smart` of the state is whether the playing list has it. */
 export function useSmartChosen(): boolean {
-  return useSyncExternalStore(subscribe, () => smartChosen);
+  return useSyncExternalStore(subscribeListen, () => smartChosen);
 }
 
 /** The Hub did not answer or the session is over: the plain shuffle goes on. */

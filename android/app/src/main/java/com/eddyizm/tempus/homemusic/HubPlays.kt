@@ -415,6 +415,7 @@ object HubPlays {
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            HubWave.onTrackSelected(mediaItem?.mediaId)
             // a new queue (setMediaItems) or the queue cleared, which no discontinuity reports
             val open = tracker.openId
             if (open != null && mediaItem?.mediaId != open) tracker.leave(open, null, now(), ended = false)

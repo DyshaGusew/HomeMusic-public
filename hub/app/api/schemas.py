@@ -1026,6 +1026,8 @@ class WaveNextIn(BaseModel):
     played: list[Any] = Field(default_factory=list, max_length=500)
     # refs (as `tracks[].ref`) of the wave's tracks the client still has ahead, not started: the answer replaces them
     queued: list[str] = Field(default_factory=list, max_length=50)
+    # Tracks passed by the playhead, including skips before playback could start.
+    visited: list[str] = Field(default_factory=list, max_length=500)
 
 
 class WaveTrackOut(TrackOut):
@@ -1037,6 +1039,7 @@ class WaveTrackOut(TrackOut):
     generator_title: str
     familiar: bool
     sim: float | None = None
+    fingerprint: str | None = None
 
 
 class WaveOut(BaseModel):

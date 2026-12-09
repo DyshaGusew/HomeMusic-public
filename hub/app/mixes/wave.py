@@ -31,7 +31,7 @@ import math
 import random
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
@@ -138,8 +138,9 @@ class State:
     space: dict[str, Any] | None = None
     pool: dict[str, build.Cand] = field(default_factory=dict)  # by ref: not handed out
     out: dict[str, build.Cand] = field(default_factory=dict)  # handed out, not started (the client's queue)
+    offered: dict[str, str] = field(default_factory=dict)  # ref -> fingerprint, including superseded queues
     played: list[Played] = field(default_factory=list)
-    heard: set[str] = field(default_factory=set)  # fingerprints of every track started: never again
+    heard: set[str] = field(default_factory=set)  # fingerprints already visited by the playhead
     skips: dict[str, int] = field(default_factory=dict)  # artist key -> early skips in the session
     pos: list[str] = field(default_factory=list)  # vector keys of the session's likes and finished tracks
     neg: list[str] = field(default_factory=list)  # ... of its early skips and dislikes
@@ -157,7 +158,8 @@ class State:
         return {"version": self.version, "taste_model": self.taste_model, "seen": sorted(self.seen),
                 "signals": self.signals, "positive_weights": self.positive_weights, "space": self.space,
                 "pool": [cand_json(c) for c in self.pool.values()], "out": [cand_json(c) for c in self.out.values()],
-                "played": [p.__dict__ for p in self.played], "heard": sorted(self.heard), "skips": self.skips,
+                "played": [p.__dict__ for p in self.played], "heard": sorted(self.heard), "offered": self.offered,
+                "skips": self.skips,
                 "pos": self.pos, "neg": self.neg, "radios": self.radios, "seeds_used": self.seeds_used,
                 "started": self.started, "started_familiar": self.started_familiar,
                 "started_liked": self.started_liked, "downloads": self.downloads,
@@ -174,7 +176,8 @@ class State:
                  started=int(d.get("started") or 0), started_familiar=int(d.get("started_familiar") or 0),
                  started_liked=int(d.get("started_liked") or 0),
                  downloads=list(d.get("downloads") or []), gens=dict(d.get("gens") or {}),
-                 heard=set(d.get("heard") or []), seed_artist=d.get("seed_artist"), chart=d.get("chart"))
+                 heard=set(d.get("heard") or []), offered=dict(d.get("offered") or {}),
+                 seed_artist=d.get("seed_artist"), chart=d.get("chart"))
         st.pool = {c.track.ref: c for c in map(cand_of, d.get("pool") or [])}
         st.out = {c.track.ref: c for c in map(cand_of, d.get("out") or [])}
         st.played = [Played(**p) for p in d.get("played") or []]
@@ -182,6 +185,9 @@ class State:
 
     def known_fps(self) -> set[str]:
         return self.heard | {fp_of(c) for c in [*self.pool.values(), *self.out.values()]}
+
+    def pool_size(self) -> int:
+        return sum(fp_of(c) not in self.heard for c in self.pool.values())
 
 
 @dataclass
@@ -229,6 +235,11 @@ async def _runtime(sid: str, user: User) -> Runtime:
             if row is None or row.user_id != user.id or row.updated_at < utcnow() - IDLE:
                 raise WaveError(404, "Волна закончилась: запустите новую")
             rt = Runtime(user_id=user.id, mode=row.mode, state=State.load(row.state_json or {}))
+            if "offered" not in (row.state_json or {}):
+                rt.state.offered.update((await s.execute(
+                    select(WaveItem.ref, WaveItem.fingerprint).where(WaveItem.session_id == sid)
+                )).tuples().all())
+                rt.state.offered.update((ref, fp_of(c)) for ref, c in rt.state.out.items())
             if "seen" not in (row.state_json or {}):
                 # Legacy state has no event ledger. Preserve its already-saved learning
                 # rather than applying the old journal again when an offline client retries.
@@ -645,7 +656,8 @@ def pick(st: State, p: Profile, mode: str, vectors: dict[str, list[float]], n: i
     `values` gets the `value` of every candidate ranked, by ref (the analytics of `wave_items`)."""
     pos = _weighted_center(st.positive_weights, vectors) if st.taste_model == "v2" else _center(st.pos, vectors)
     neg = None if st.taste_model == "v2" else _center(st.neg, vectors)
-    pool = [c for c in [*st.out.values(), *st.pool.values()] if c is not first and not _disliked(c, p)]
+    pool = [c for c in [*st.out.values(), *st.pool.values()]
+            if c is not first and fp_of(c) not in st.heard and not _disliked(c, p)]
     vals = {id(c): value(c, st, vectors, pos, neg, c.track.ref in queued) for c in pool}
     if values is not None:
         values.update((c.track.ref, vals[id(c)]) for c in pool)
@@ -681,6 +693,8 @@ def pick(st: State, p: Profile, mode: str, vectors: dict[str, list[float]], n: i
             break
         ranked.remove(best)
         out.append(best)
+        fp = fp_of(best)
+        ranked = [c for c in ranked if fp_of(c) != fp]
     return out
 
 
@@ -746,6 +760,9 @@ def _match(st: State, ref: str | None, nd: str | None) -> tuple[str, build.Cand 
     for x in reversed(st.played):
         if (ref and x.ref == ref) or (nd and x.nd_song_id == nd):
             return "played", x
+    for candidate_ref, c in st.pool.items():
+        if candidate_ref in st.offered and ((ref and candidate_ref == ref) or (nd and c.nd_song_id == nd)):
+            return "pool", c
     return None
 
 
@@ -1110,7 +1127,7 @@ async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, or
                 first.familiar = build.keep(first, profile, cfg) and first.familiar
                 first.score = build.score(first, weights(), profile)
         if first is not None:
-            rt.state.heard.add(fp_of(first))  # the radios' copies of the seed stay out
+            rt.state.out[first.track.ref] = first  # exclude the radios' copies of the seed
         gens = (chart_generators(profile, chart_tracks, chart_tracks[:CHART_SEEDS]) if chart is not None
                 else generators(profile, seed_track, seed_artist, seeds))
         await _gather(sid, rt, list(gens.items()), lambda: len(rt.state.pool) >= 2 * BATCH)
@@ -1119,9 +1136,9 @@ async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, or
     return Batch(sid, title_of(seed_json), mode, seed_json, tracks, pending)
 
 
-async def next_batch(user: User, sid: str, played: list[Any], queued: list[str]) -> Batch:
+async def next_batch(user: User, sid: str, played: list[Any], queued: list[str], visited: Sequence[str] = ()) -> Batch:
     rt = await _runtime(sid, user)
-    if not rt.state.pool and rt.tasks:  # nothing to pick from yet: the sources still answer (outside the lock)
+    if not rt.state.pool_size() and rt.tasks:  # nothing to pick from yet: the sources still answer (outside the lock)
         await asyncio.wait(set(rt.tasks), timeout=get_settings().wave_wait_s)
     async with rt.lock:
         async with session_scope() as s:
@@ -1138,7 +1155,8 @@ async def next_batch(user: User, sid: str, played: list[Any], queued: list[str])
         await _profile(rt, user)  # Must follow the event transaction, including external state changes.
         await learn(sid, rt, events)
         st = rt.state
-        if len(st.pool) < POOL_LOW:
+        st.heard.update(st.offered[ref] for ref in visited if ref in st.offered)
+        if st.pool_size() < POOL_LOW:
             _refill(sid, rt)
         tracks = await _hand_out(sid, rt, {q for q in queued if q in st.out})
         pending = bool(rt.tasks)
@@ -1199,7 +1217,8 @@ async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand |
     for c in tracks:
         st.pool.pop(c.track.ref, None)
         st.out[c.track.ref] = c
-    if unavailable and len(st.pool) < POOL_LOW:
+        st.offered[c.track.ref] = fp_of(c)
+    if unavailable and st.pool_size() < POOL_LOW:
         _refill(sid, rt)
     await _save(sid, rt)
     try:  # its own transaction after the state's: a failure here never costs the wave its answer or its state

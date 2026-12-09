@@ -27,7 +27,7 @@ async def track_outs(s: AsyncSession, cands: list, user_id: int) -> list[WaveTra
             d.update(owned=True, nd_song_id=c.nd_song_id, library_track_id=c.library_track_id or d.get("library_track_id"))
         g = wave.top_generator(c)
         tracks.append(WaveTrackOut(**d, generator=g, generator_title=wave.generator_title(g), familiar=c.familiar,
-                                   sim=c.sim))
+                                   sim=c.sim, fingerprint=wave.fp_of(c)))
     return tracks
 
 
@@ -60,7 +60,7 @@ async def next_(session_id: str, body: WaveNextIn, user: User = Depends(current_
                 s: AsyncSession = Depends(get_session, scope="function")):
     """The events since the last call; the next 5 tracks, picked again with them (they replace `queued`)."""
     try:
-        b = await wave.next_batch(user, session_id, body.played, body.queued)
+        b = await wave.next_batch(user, session_id, body.played, body.queued, body.visited)
     except wave.WaveError as e:
         raise HTTPException(e.status, str(e)) from e
     return await wave_out(s, b, user.id)

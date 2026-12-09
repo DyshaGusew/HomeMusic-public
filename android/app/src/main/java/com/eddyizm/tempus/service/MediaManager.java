@@ -278,6 +278,11 @@ public class MediaManager {
 
     @OptIn(markerClass = UnstableApi.class)
     public static void startQueue(ListenableFuture<MediaBrowser> mediaBrowserListenableFuture, List<Child> media, int startIndex, long startPositionMs) {
+        startQueue(mediaBrowserListenableFuture, media, startIndex, startPositionMs, false);
+    }
+
+    @OptIn(markerClass = UnstableApi.class)
+    public static void startQueue(ListenableFuture<MediaBrowser> mediaBrowserListenableFuture, List<Child> media, int startIndex, long startPositionMs, boolean inQueueOrder) {
         HubPlays.onQueueStarted(media);
         if (LanRemoteSession.routeSongs(media, "replace", startIndex, startPositionMs)) return;
         if (mediaBrowserListenableFuture != null) {
@@ -297,6 +302,7 @@ public class MediaManager {
                             new Handler(Looper.getMainLooper()).post(() -> {
                                 if (LanRemoteSession.isActive()) return;
                                 justStarted.set(true);
+                                if (inQueueOrder) browser.setShuffleModeEnabled(false);
                                 browser.setMediaItems(items, startIndex, startPositionMs);
                                 browser.prepare();
 

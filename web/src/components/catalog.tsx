@@ -98,6 +98,7 @@ export function TrackRow({
   showAlbum = false,
   link = true,
   onPlay,
+  onListen,
   queue,
   menuExtra,
 }: {
@@ -108,6 +109,8 @@ export function TrackRow({
   link?: boolean;
   /** Plays with context in the app's player (the rest of the album or list); by default the track alone. */
   onPlay?: () => void;
+  /** Launch this track with a list-specific playback order. */
+  onListen?: () => void;
   /** The list this row is in: the page player plays on through it. */
   queue?: readonly TrackOut[];
   /** More actions of the row's ⋯ menu (a playlist's «Убрать из плейлиста»). */
@@ -128,9 +131,9 @@ export function TrackRow({
     setBusy(false);
   };
   const all = canPlayAll();
-  const listenHere = all
+  const listenHere = onListen ?? (all
     ? () => playTracks(queue?.includes(track) ? queue : [track], track)
-    : () => listen(listenTrack(track), queue?.map(listenTrack));
+    : () => listen(listenTrack(track), queue?.map(listenTrack)));
   const songId = track.owned && canPlay() ? track.nd_song_id : null;
   // owned: the app's player; in a browser there is none, so the page plays the library file
   const play = all ? listenHere : songId ? (onPlay ?? (() => playSongs([songId]))) : track.owned && !canPlay() ? listenHere : undefined;

@@ -1110,6 +1110,7 @@ export interface WaveNextIn {
   played: PlayEventIn[];
   /** refs of the wave's tracks still ahead in the player, not started: the answer replaces them */
   queued: string[];
+  visited?: string[];
 }
 
 export interface WaveTrackOut extends TrackOut {
@@ -1117,6 +1118,7 @@ export interface WaveTrackOut extends TrackOut {
   generator_title: string;
   familiar: boolean;
   sim?: number | null;
+  fingerprint?: string | null;
 }
 
 // «Умное перемешивание» (MIXES.md 8, hub/API.md «Умное перемешивание»)

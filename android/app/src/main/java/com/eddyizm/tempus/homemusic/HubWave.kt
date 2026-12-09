@@ -149,6 +149,12 @@ object HubWave {
         }
     }
 
+    fun onTrackSelected(mediaId: String?) {
+        HomeMusic.main.post {
+            if (session?.visit(mediaId) == true) ask()
+        }
+    }
+
     /** «Не нравится» went straight to the Hub (`/api/dislikes`); a wave track ahead goes at the next answer. */
     @JvmStatic
     fun onDisliked(mediaId: String) {
@@ -264,7 +270,8 @@ object HubWave {
         result.onSuccess { (out, prepared) ->
             wave.sent(request)
             wave.failures = 0
-            apply(wave, prepared)
+            val fresh = fresh(wave, prepared)
+            if (prepared.isEmpty() || fresh.isNotEmpty()) apply(wave, fresh)
             wave.settledFor = wave.askedFor
             if (wave.again) {
                 ask()
@@ -272,7 +279,7 @@ object HubWave {
             }
             kickPreload(wave)
             val left = player(wave)?.let { ahead(it, wave).size } ?: return
-            if (prepared.isEmpty() && out.pending && left <= WaveSession.LOW_WATER) {
+            if (fresh.isEmpty() && out.pending && left <= WaveSession.LOW_WATER) {
                 wave.polls++
                 WaveRetry.afterPending(wave.polls)?.let(::schedule)
             } else {
@@ -290,6 +297,11 @@ object HubWave {
             val left = player(wave)?.let { ahead(it, wave).size } ?: return
             if (wave.again || left <= WaveSession.LOW_WATER) WaveRetry.afterFailure(wave.failures)?.let(::schedule)
         }
+    }
+
+    private fun fresh(wave: WaveSession, prepared: List<Prepared>): List<Prepared> {
+        if (wave.visit(player(wave)?.currentMediaItem?.mediaId)) wave.again = true
+        return wave.freshIndices(prepared.map { it.track }).map { prepared[it] }
     }
 
     /** The answer replaces the wave's tracks ahead ([WavePlan]). */
@@ -336,7 +348,7 @@ object HubWave {
                 result.onSuccess { (id, _, prepared) ->
                     wave.renew(id)
                     HubPlays.addContexts(wave.ids().associateWith { wave.context }, launchesOf(wave))
-                    apply(wave, prepared)
+                    apply(wave, fresh(wave, prepared))
                     if (wave.again) ask() else kickPreload(wave)
                 }.onFailure { e ->
                     Log.w(TAG, "renew: ${e.message}")

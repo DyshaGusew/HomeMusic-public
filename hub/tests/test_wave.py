@@ -391,6 +391,29 @@ async def test_the_answer_replaces_the_queue(env, monkeypatch) -> None:
     assert [t["ref"] for t in played][:2] == refs[3:] and refs[0] not in [t["ref"] for t in played]
 
 
+async def test_fast_skips_exclude_previously_offered_tracks_for_the_whole_wave(env, monkeypatch) -> None:
+    c = env["client"]
+    await history(env["admin"])
+    fake_sources(monkeypatch, [tr(5000 + i) for i in range(40)])
+    w = (await c.post("/api/wave/start", json={})).json()
+    sid = w["session_id"]
+    first = [t["ref"] for t in w["tracks"]]
+    endpoint = f"/api/wave/{sid}/next"
+
+    # This reply had already left the server when the client moved on to the last track in its first batch.
+    response = await c.post(endpoint, json={"visited": [first[0]], "queued": first[1:3]})
+    assert response.status_code == 200
+    skipped = [first[1], first[-1]]
+    response = await c.post(endpoint, json={"visited": skipped, "queued": first[1:]})
+    assert response.status_code == 200
+    assert not set(skipped + first[:1]).intersection(t["ref"] for t in response.json()["tracks"])
+
+    wave.forget_sessions([sid])
+    response = await c.post(endpoint, json={"queued": first})
+    assert response.status_code == 200 and response.json()["tracks"]
+    assert not set(skipped + first[:1]).intersection(t["ref"] for t in response.json()["tracks"])
+
+
 async def test_dislikes_during_the_wave_keep_tracks_and_artists_out(env, monkeypatch) -> None:
     c = env["client"]
     await history(env["admin"])

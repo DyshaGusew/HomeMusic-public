@@ -1102,11 +1102,6 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<boolea
     const end = offset + SEARCH_PAGE;
     return send(res, 200, { tracks: all.slice(offset, end), next_offset: end < all.length ? end : null }), true;
   }
-  if (p === '/api/search/lyrics') {
-    const q = (url.searchParams.get('q') ?? '').toLowerCase();
-    const tracks = 'ночной город зажигает фонари'.includes(q) ? [trackOut(0, 1)] : [];
-    return send(res, 200, { library: [], artists: [], albums: [], tracks, tracks_next: null, errors: [] }), true;
-  }
   if (p === '/api/search/providers') {
     const q = url.searchParams.get('q') ?? 'Трек';
     const group = url.searchParams.get('group');
@@ -1411,6 +1406,9 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<boolea
       const ref = String(e.ref ?? '');
       if (e.kind === 'start' && !w.played.includes(ref)) w.played.push(ref);
       if ((e.kind === 'skip' && Number(e.position_s ?? 0) < 30) || e.kind === 'dislike') w.skipped.add(waveTrack(ref).artist);
+    }
+    for (const ref of (b.visited as string[] | undefined) ?? []) {
+      if (!w.played.includes(ref)) w.played.push(ref);
     }
     console.log('[mock] wave next:', events.map((e) => `${e.kind} ${e.ref}`).join(' | '), '| queued', ((b.queued as string[]) ?? []).join(','));
     await delay(400);

@@ -19,9 +19,9 @@ import { canPlay, canPlayAll, playList } from '../lib/player';
 import { Link, navigate } from '../lib/router';
 import { MixCard } from './Mix';
 
-export type SearchTab = 'catalog' | 'lyrics' | 'files' | 'reuploads';
+export type SearchTab = 'catalog' | 'files' | 'reuploads';
 
-export const searchTab = (v: string | null): SearchTab => (v === 'lyrics' || v === 'files' || v === 'reuploads' ? v : 'catalog');
+export const searchTab = (v: string | null): SearchTab => (v === 'files' || v === 'reuploads' ? v : 'catalog');
 
 export function SearchPage({ initialQuery, initialTab }: { initialQuery: string; initialTab: SearchTab }) {
   const [q, setQ] = useState(initialQuery);
@@ -62,32 +62,39 @@ export function SearchPage({ initialQuery, initialTab }: { initialQuery: string;
     <div>
       <header className="pt-safe sticky top-0 z-20 bg-bg/95 px-4 pb-3 backdrop-blur">
         <h1 className="pb-3 pt-4 text-2xl font-bold">Поиск</h1>
-        <div className="relative">
-          <Icon name="search" size={20} className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-dim" />
-          <input
-            ref={inputRef}
-            type="search"
-            maxLength={512}
-            enterKeyHint="search"
-            className="input h-12 rounded-full pl-11 pr-11"
-            placeholder={tab === 'lyrics' ? 'Строка из песни' : 'Исполнитель, альбом или трек'}
-            aria-label="Поиск"
-            value={q}
-            onChange={(e) => setQ(e.target.value)}
-            onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-          />
-          {q && (
-            <IconButton
-              icon="x"
-              label="Очистить"
-              className="absolute right-0.5 top-1/2 -translate-y-1/2 text-muted"
-              onClick={() => {
-                setQ('');
-                inputRef.current?.focus();
-              }}
+        <form
+          className="flex items-center gap-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            inputRef.current?.blur();
+          }}
+        >
+          <div className="relative min-w-0 flex-1">
+            <Icon name="search" size={20} className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-dim" />
+            <input
+              ref={inputRef}
+              type="search"
+              maxLength={512}
+              enterKeyHint="search"
+              className="input h-12 rounded-full pl-11 pr-11"
+              placeholder="Исполнитель, альбом или трек"
+              aria-label="Поиск"
+              value={q}
+              onChange={(e) => setQ(e.target.value)}
             />
-          )}
-        </div>
+            {q && (
+              <IconButton
+                icon="x"
+                label="Очистить"
+                className="absolute right-0.5 top-1/2 -translate-y-1/2 text-muted"
+                onClick={() => {
+                  setQ('');
+                  inputRef.current?.focus();
+                }}
+              />
+            )}
+          </div>
+        </form>
         <div className="mt-3">
           <Segmented<SearchTab>
             label="Где искать"
@@ -95,7 +102,6 @@ export function SearchPage({ initialQuery, initialTab }: { initialQuery: string;
             onChange={setTab}
             options={[
               { value: 'catalog', label: 'Каталог' },
-              { value: 'lyrics', label: 'По тексту' },
               { value: 'files', label: 'Файлы' },
               { value: 'reuploads', label: 'Без цензуры' },
             ]}
@@ -105,11 +111,7 @@ export function SearchPage({ initialQuery, initialTab }: { initialQuery: string;
 
       {historyError && <div className="px-4 pb-3"><Notice>{historyError}</Notice></div>}
 
-      {tab === 'lyrics' ? (
-        dq.length >= 2 ? <LyricsResults key={dq} q={dq} /> : (
-          <Empty icon="note" title="Поиск по тексту" text="Введите фразу из песни. Поиск идёт по текстам из библиотеки и тем, которые уже загружались в плеере." />
-        )
-      ) : !dq ? (
+      {!dq ? (
         <>
           <MixCard />
           <WaveCard />
@@ -117,7 +119,7 @@ export function SearchPage({ initialQuery, initialTab }: { initialQuery: string;
           <RecentSearches onPick={setQ} />
         </>
       ) : tab === 'catalog' ? (
-        <CatalogResults q={dq} onSearchLyrics={() => setTab('lyrics')} />
+        <CatalogResults q={dq} />
       ) : tab === 'files' ? (
         <ProviderResults q={dq} />
       ) : (
@@ -288,25 +290,7 @@ function useMoreTracks(q: string, first: SearchOut | undefined) {
   return { tracks, trigger, sentinel, loading: cur.loading, failed: cur.failed, loadMore };
 }
 
-function LyricsResults({ q }: { q: string }) {
-  const res = useAsync((signal) => api.searchLyrics(q, signal), [q]);
-  if (res.loading) return <SkeletonRows n={5} />;
-  if (res.error) return <ErrorState text={res.error} onRetry={() => res.reload()} />;
-  const tracks = res.data?.tracks ?? [];
-  const library = res.data?.library ?? [];
-  if (!tracks.length && !library.length) {
-    return <Empty icon="note" title="Строка не найдена" text="Попробуйте более короткую фразу. Поиск охватывает тексты, доступные на сервере." />;
-  }
-  return (
-    <section aria-label="Найдено по тексту">
-      <SectionTitle>Найдено по тексту</SectionTitle>
-      {tracks.map((t) => <TrackRow key={t.ref} track={t} queue={tracks} showAlbum link={false} />)}
-      {library.map((t) => <LibraryTrackRow key={t.id} t={t} />)}
-    </section>
-  );
-}
-
-function CatalogResults({ q, onSearchLyrics }: { q: string; onSearchLyrics: () => void }) {
+function CatalogResults({ q }: { q: string }) {
   const res = useAsync((s) => api.search(q, s).then((out) => ({ q, out })), [q]);
   const fresh = res.data?.q === q ? res.data.out : peekCache<SearchOut>(withQuery('/api/search', { q }));
   // while a new search loads, the results of the previous one stay on screen
@@ -326,9 +310,7 @@ function CatalogResults({ q, onSearchLyrics }: { q: string; onSearchLyrics: () =
         </div>
       )}
       {empty && (
-        <Empty icon="search" title="Ничего не найдено" text="Попробуйте другое написание или поищите среди файлов в источниках.">
-          <Button icon="note" onClick={onSearchLyrics}>Искать по тексту</Button>
-        </Empty>
+        <Empty icon="search" title="Ничего не найдено" text="Попробуйте другое написание или поищите среди файлов в источниках." />
       )}
 
       {data.library.length > 0 && (

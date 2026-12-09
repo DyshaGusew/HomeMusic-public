@@ -13,7 +13,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import listen
 from app.api.library import track_out
-from app.api.schemas import ProviderSearchOut, SearchHistoryIn, SearchHistoryOut, SearchOut, SearchTracksOut
+from app.api.schemas import (
+    ProviderSearchOut,
+    SearchHistoryIn,
+    SearchHistoryOut,
+    SearchOut,
+    SearchTracksOut,
+)
 from app.auth import current_user
 from app.catalog.hitmoz_catalog import track_from_candidate
 from app.catalog.models import CatalogTrack, SearchResults
@@ -21,10 +27,8 @@ from app.config import get_settings
 from app.db import get_session
 from app.events import bus
 from app.library.owned import annotate_albums, annotate_tracks
-from app.lyrics_search import find as find_lyrics
 from app.matching.normalize import has_cyrillic
 from app.matching.select import rank_candidates
-from app.mixes.resolve import library_track
 from app.models import SearchHistory, Track, User, utcnow
 from app.providers.base import TrackQuery
 from app.search_names import alternatives, name_score, primary_query, words
@@ -202,21 +206,6 @@ def _unique(tracks: list[CatalogTrack]) -> list[CatalogTrack]:
     """Deezer may list a track twice; the PWA keys rows by ref."""
     seen: set[str] = set()
     return [t for t in tracks if not (t.ref in seen or seen.add(t.ref))]
-
-
-@router.get("/lyrics", response_model=SearchOut)
-async def search_lyrics(q: str = Query(min_length=2, max_length=512), user: User = Depends(current_user),
-                        s: AsyncSession = Depends(get_session, scope="function")):
-    matches = await find_lyrics(s, q)
-    library = [t for t in matches if isinstance(t, Track)]
-    ready = {library_track(t).ref: t for t in library if t.nd_song_id}
-    tracks = [library_track(t) if isinstance(t, Track) else t for t in matches
-              if not isinstance(t, Track) or t.nd_song_id]
-    annotated = await annotate_tracks(s, _unique(tracks), user.id)
-    for t in annotated:
-        if item := ready.get(t.ref):
-            t.nd_song_id, t.library_track_id, t.owned = item.nd_song_id, item.id, True
-    return SearchOut(tracks=annotated, library=[track_out(t) for t in library if not t.nd_song_id])
 
 
 @router.get("/tracks", response_model=SearchTracksOut)

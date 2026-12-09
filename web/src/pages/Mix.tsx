@@ -6,7 +6,7 @@ import { Icon } from '../components/Icon';
 import { Button, Cover, ErrorState, IconButton, PageHeader, ProgressBar, Segmented, SkeletonRows, Spinner, cx } from '../components/ui';
 import { fmtLength, plural } from '../lib/format';
 import { useAsync, useCachedPage, useDebounced, useInterval } from '../lib/hooks';
-import { listen } from '../lib/listen';
+import { listen, listenAll, shuffled } from '../lib/listen';
 import { canPlay, canPlayAll, playList, playTracks } from '../lib/player';
 import { Link, goBack, navigate } from '../lib/router';
 import { useSession } from '../lib/session';
@@ -159,22 +159,17 @@ export function MixPage({ id }: { id: number }) {
   const context = mixContext(mix.id);
   // Older apps: the library songs of the mix play in the app's player, in mix order.
   const oldApp = canPlay() && !canPlayAll();
-  const playOld = (from?: MixTrackOut) =>
-    playList(
-      tracks.filter((t) => t.owned),
-      (t) => t.nd_song_id,
-      from,
-    );
-  const playAll =
-    tracks.length === 0
-      ? null
-      : canPlayAll()
-        ? () => playTracks(tracks, undefined, context, 'mix_page')
-        : oldApp
-          ? tracks.some((t) => t.owned && t.nd_song_id)
-            ? () => playOld()
-            : null
-          : () => listen(listenTrack(tracks[0]), tracks.map(listenTrack), context, 'mix_page');
+  const playable = oldApp ? tracks.filter((t) => t.owned && !!t.nd_song_id) : tracks;
+  const playMix = (shuffle: boolean) => {
+    if (canPlayAll()) playTracks(shuffle ? shuffled(tracks) : tracks, undefined, context, 'mix_page');
+    else if (oldApp) playList(shuffle ? shuffled(playable) : playable, (t) => t.nd_song_id);
+    else listenAll(tracks.map(listenTrack), { shuffle, context, origin: 'mix_page', allowSmart: false });
+  };
+  const playFrom = (track: MixTrackOut) => {
+    if (canPlayAll()) playTracks(tracks, track, context, 'mix_page');
+    else if (oldApp && track.owned) playList(playable, (t) => t.nd_song_id, track);
+    else listen(listenTrack(track), tracks.map(listenTrack), context, 'mix_page', { shuffle: false });
+  };
 
   const setMode = async (mode: MixMode) => {
     if (!settings || mode === settings.mode) return;
@@ -223,13 +218,18 @@ export function MixPage({ id }: { id: number }) {
         </div>
       </div>
 
-      <div className="px-4 pb-2">{playAll && <Button variant="primary" icon="play" block onClick={playAll}>Слушать всё</Button>}</div>
+      {playable.length > 0 && (
+        <div className="flex flex-wrap gap-2 px-4 pb-2">
+          <Button variant="primary" icon="play" className="flex-1" onClick={() => playMix(false)}>Слушать</Button>
+          {playable.length > 1 && <Button icon="shuffle" className="flex-1" onClick={() => playMix(true)}>Вперемешку</Button>}
+        </div>
+      )}
 
       {current && settings && <MixModes settings={settings} busy={modeBusy} building={building} isAdmin={me.is_admin} onMode={setMode} onRebuild={rebuild} />}
 
       <section aria-label="Песни микса" className="pt-2">
         {tracks.map((t) => (
-          <TrackRow key={`${t.position}:${t.ref}`} track={t} link={false} onPlay={oldApp ? () => playOld(t) : undefined} queue={tracks} />
+          <TrackRow key={`${t.position}:${t.ref}`} track={t} link={false} onPlay={() => playFrom(t)} onListen={() => playFrom(t)} />
         ))}
         {!tracks.length && <p className="px-4 py-6 text-center text-muted">В миксе пока нет песен</p>}
       </section>

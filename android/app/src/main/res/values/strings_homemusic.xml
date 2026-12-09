@@ -237,6 +237,7 @@
     <string name="homemusic_mix_onboarding">Выберите исполнителей</string>
     <string name="homemusic_mix_none">Появится утром</string>
     <string name="homemusic_mix_play">Слушать микс дня</string>
+    <string name="homemusic_mix_shuffle">Слушать микс дня вперемешку</string>
     <plurals name="homemusic_mix_songs">
         <item quantity="one">%d песня</item>
         <item quantity="few">%d песни</item>

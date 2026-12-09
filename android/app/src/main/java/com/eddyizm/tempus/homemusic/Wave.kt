@@ -51,6 +51,8 @@ open class WaveTrack {
     @SerializedName("cover_url") var coverUrl: String? = null
     @SerializedName("duration_s") var durationS: Double? = null
     var generator: String? = null
+    var isrc: String? = null
+    var fingerprint: String? = null
 
     /** A library song plays from Navidrome, anything else streams from the Hub ([HubTracks]). */
     val songId: String? get() = ndSongId?.takeIf { owned && it.isNotBlank() }
@@ -87,9 +89,9 @@ class WaveOut {
 }
 
 /** `WaveNextIn`. */
-class WaveNextIn(val played: List<PlayEvent>, val queued: List<String>) {
+class WaveNextIn(val played: List<PlayEvent>, val queued: List<String>, val visited: List<String> = emptyList()) {
     fun compatible(typedFavorites: Boolean, compensationChains: Boolean = typedFavorites, account: String? = null) =
-        WaveNextIn(played.filter { it.supported(typedFavorites, compensationChains) && (it.account == null || it.account == account) }.take(500), queued)
+        WaveNextIn(played.filter { it.supported(typedFavorites, compensationChains) && (it.account == null || it.account == account) }.take(500), queued, visited)
 }
 
 /**
@@ -105,6 +107,9 @@ class WaveSession(id: String, val title: String?, val seed: Map<String, Any?>?, 
 
     // queue entry (a Navidrome song id or hub:<ref>) → the track's ref, as `queued` wants it
     private val refs = HashMap<String, String>()
+    private val trackKeys = HashMap<String, List<String>>()
+    private val visited = HashSet<String>()
+    private val unreported = LinkedHashSet<String>()
     private val unsent = ArrayList<PlayEvent>()
 
     /** A `next` call is under way; [again] — something happened meanwhile, ask once more after it. */
@@ -133,7 +138,30 @@ class WaveSession(id: String, val title: String?, val seed: Map<String, Any?>?, 
      */
     fun register(tracks: List<WaveTrack>): List<String> = tracks.flatMap { t ->
         val ref = t.ref?.takeIf { it.isNotBlank() } ?: return@flatMap emptyList()
+        trackKeys[ref] = keys(t)
         listOfNotNull(t.songId, HubTracks.ID_PREFIX + ref).onEach { refs[it] = ref }
+    }
+
+    private fun keys(track: WaveTrack): List<String> = listOfNotNull(
+        track.ref, track.ndSongId?.let { "nd:$it" }, track.isrc?.uppercase()?.let { "isrc:$it" },
+        track.fingerprint?.let { "song:$it" },
+    )
+
+    fun visit(mediaId: String?): Boolean {
+        if (mediaId == null) return false
+        val ref = refs[mediaId] ?: return false
+        if (!visited.add(ref)) return false
+        visited.addAll(trackKeys.getValue(ref))
+        unreported.add(ref)
+        return true
+    }
+
+    fun freshIndices(tracks: List<WaveTrack>): List<Int> {
+        val used = visited.toMutableSet()
+        return tracks.indices.filter { i ->
+            val keys = keys(tracks[i])
+            keys.isNotEmpty() && keys.none { it in used } && used.addAll(keys)
+        }
     }
 
     fun isWave(mediaId: String?): Boolean = mediaId != null && refs.containsKey(mediaId)
@@ -153,21 +181,25 @@ class WaveSession(id: String, val title: String?, val seed: Map<String, Any?>?, 
     /** The body of the next call: the events since the last answer and the refs of the wave's tracks [ahead]. */
     fun request(ahead: List<String>, typedFavorites: Boolean = true, compensationChains: Boolean = typedFavorites): WaveNextIn =
         WaveNextIn(unsent.filter { it.supported(typedFavorites, compensationChains) }.take(MAX_EVENTS),
-            ahead.mapNotNull { refs[it] }.distinct().take(MAX_QUEUED))
+            ahead.mapNotNull { refs[it] }.distinct().take(MAX_QUEUED), unreported.take(MAX_EVENTS))
 
     /** Capture all events before capability filtering, so held events cannot hide later playback. */
-    fun snapshot(ahead: List<String>) = WaveNextIn(unsent.toList(), ahead.mapNotNull { refs[it] }.distinct().take(MAX_QUEUED))
+    fun snapshot(ahead: List<String>) = WaveNextIn(unsent.toList(), ahead.mapNotNull { refs[it] }.distinct().take(MAX_QUEUED),
+        unreported.take(MAX_EVENTS))
 
     /** The Hub has the events of [request]; a failed call sends them again with the next one. */
     fun sent(request: WaveNextIn) {
         val done = request.played.mapTo(HashSet()) { it.eventId }
         unsent.removeAll { it.eventId in done }
+        unreported.removeAll(request.visited.toSet())
+        if (unreported.isNotEmpty()) again = true
     }
 
     /** The session ran out (24 h without a call, `404`): its follower takes over the tracks in the queue. */
     fun renew(newId: String) {
         id = newId
         unsent.clear()
+        unreported.clear()
         failures = 0
         polls = 0
     }

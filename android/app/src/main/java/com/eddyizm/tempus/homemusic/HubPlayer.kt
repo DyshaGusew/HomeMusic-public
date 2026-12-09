@@ -103,7 +103,8 @@ object HubPlayer {
                     return@post
                 }
                 HubPlays.expectQueue(queue, contexts(items), launches(items, origin))
-                MediaManager.startQueue(activity.mediaBrowserListenableFuture, queue, queue.indexOf(wanted).coerceAtLeast(0))
+                val mixQueue = items.first().context?.startsWith("mix:") == true
+                MediaManager.startQueue(activity.mediaBrowserListenableFuture, queue, queue.indexOf(wanted).coerceAtLeast(0), 0L, mixQueue)
                 activity.setBottomSheetInPeek(true)
             }
         }
