@@ -4,7 +4,7 @@ import type { LaunchOrigin, ListenOut } from '../api/types';
 import { startDownload } from './actions';
 import { STANDALONE } from './embedded';
 import { hubEvents } from './events';
-import { setMediaAction, setMediaPlaybackState, setNowPlaying, syncMediaPosition } from './mediaSession';
+import { setMediaAction, setMediaPlaybackState, setNowPlaying, syncMediaPosition, usePlaybackAudioSession } from './mediaSession';
 import { NATIVE_PLAYING_EVENT, canPlayAll, pauseNative, webPlayerShown } from './player';
 import { listeningAccount, newEventId, newLaunch, playEvent, routeContext, type Launch } from './plays';
 
@@ -129,8 +129,7 @@ function set(patch: Partial<ListenState>) {
     updateMediaNext();
   }
   if (phase !== state.phase) {
-    if (state.phase === 'playing') setMediaPlaybackState('playing');
-    else if (['paused', 'ended', 'error'].includes(state.phase)) setMediaPlaybackState('paused');
+    setMediaPlaybackState(state.phase === 'playing' ? 'playing' : 'paused');
   }
   // Time updates are frequent; queue edits and controls must survive an immediate reload.
   persistListening(Object.keys(patch).some((key) => key !== 'position' && key !== 'duration'));
@@ -165,11 +164,16 @@ let prefetching: { key: string; controller: AbortController } | null = null;
 let prefetchRequest = Promise.resolve();
 const PREFETCH_TRACKS = 5;
 const LOCAL_PREFETCH_MAX = 8 * 1024 ** 2;
+const IOS_BROWSER = STANDALONE && (/iPhone|iPad|iPod/.test(navigator.userAgent)
+  || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1));
+let iosPrefetch: { ref: string; quality: 'mobile-aac' | undefined; controller: AbortController } | null = null;
 const SAVE_DATA_KEY = 'hm-web-save-data';
 const localPrefetched = new Map<string, Blob>();
 let playingObjectUrl: string | null = null;
 let sourceStartPosition = 0;
 let sourceHasPlayed = false;
+let skipFailedSource = false;
+let sourceError: string | null = null;
 let saveData = STANDALONE;
 try { saveData = STANDALONE && localStorage.getItem(SAVE_DATA_KEY) !== 'off'; } catch { /* storage is optional */ }
 
@@ -181,6 +185,7 @@ export function setSaveData(enabled: boolean) {
   saveData = enabled;
   try { localStorage.setItem(SAVE_DATA_KEY, enabled ? 'on' : 'off'); } catch { /* storage is optional */ }
   stopPrefetch();
+  stopIosPrefetch();
   localPrefetched.clear();
   prefetchNext();
 }
@@ -352,7 +357,9 @@ function el(): HTMLAudioElement {
   a.addEventListener('ratechange', () => syncMediaPosition(a));
   a.addEventListener('play', pauseNative);
   a.addEventListener('playing', () => {
+    if (a.paused || a.ended || !state.track) return;
     sourceHasPlayed = true;
+    setNowPlaying(state.track);
     set({ phase: 'playing', error: null });
     syncMediaPosition(a);
     refreshInfo();
@@ -373,16 +380,18 @@ function el(): HTMLAudioElement {
   });
   // Pauses from outside (audio focus, lock screen); switching tracks also fires one, during 'resolving'.
   a.addEventListener('pause', () => {
+    if (!a.paused || a.ended) return;
     suspendClock();
     stopPrefetch();
-    if (!a.ended && (state.phase === 'playing' || state.phase === 'loading')) set({ phase: 'paused' });
+    if (state.phase === 'playing' || state.phase === 'loading') set({ phase: 'paused' });
     if (state.phase === 'paused') syncMediaPosition(a);
   });
   // the same element plays on: it was unlocked by the first tap, so the next track may start without one
   a.addEventListener('ended', () => {
+    if (!a.ended || !state.track) return;
     stopPrefetch();
     reportEnd(true);
-    if (state.repeat === 'one') start(state.queue, state.index, true);
+    if (state.repeat === 'one' && !onWave()) start(state.queue, state.index, true);
     else if (hasNext(state)) start(state.queue, state.index + 1, true);
     else if (state.repeat === 'all' && !onWave()) start(state.queue, 0, true);
     else set({ phase: 'ended' });
@@ -406,7 +415,9 @@ function el(): HTMLAudioElement {
       return;
     }
     reportEnd(false, true);
-    set({ phase: 'error', error: state.error ?? 'Не удалось воспроизвести' });
+    if (skipFailedSource && hasNext(state) && state.phase !== 'paused') return start(state.queue, state.index + 1, true);
+    set({ phase: skipFailedSource && onWave() && state.phase !== 'paused' ? 'ended' : 'error',
+      error: sourceError ?? 'Не удалось воспроизвести' });
   });
   // the app's player started: one player on screen, so this one closes (the app shows its own again)
   window.addEventListener(NATIVE_PLAYING_EVENT, stopListening);
@@ -415,9 +426,11 @@ function el(): HTMLAudioElement {
 }
 
 function play(a: HTMLAudioElement) {
+  usePlaybackAudioSession();
+  const source = resolving;
   // NotAllowedError (no user gesture): wait for the play button; AbortError: a newer track or a pause won.
   a.play().catch((e: unknown) => {
-    if ((e as Error)?.name === 'NotAllowedError') set({ phase: 'paused' });
+    if ((e as Error)?.name === 'NotAllowedError' && resolving === source) set({ phase: 'paused' });
   });
 }
 
@@ -434,6 +447,8 @@ function start(queue: readonly ListenTrack[], index: number, auto = false, posit
   pendingSeek = position;
   sourceStartPosition = position;
   sourceHasPlayed = false;
+  skipFailedSource = auto || listContext.startsWith('wave:');
+  sourceError = null;
   set({ track, queue, index, context: listContext, phase: autoplay ? 'resolving' : 'paused', info: null, error: null, position, duration: track.duration_s ?? 0 });
   stopPrefetch();
   const quality = saveData ? 'mobile-aac' : undefined;
@@ -446,7 +461,7 @@ function start(queue: readonly ListenTrack[], index: number, auto = false, posit
   if (previousUrl) URL.revokeObjectURL(previousUrl);
   if (autoplay) play(a);
   else a.load();
-  setNowPlaying(track);
+  setNowPlaying(autoplay ? null : track);
   syncMediaPosition();
   setMediaAction('play', resume);
   setMediaAction('pause', pause);
@@ -454,6 +469,7 @@ function start(queue: readonly ListenTrack[], index: number, auto = false, posit
     if (details.seekTime !== undefined) seek(details.seekTime);
   });
   setMediaAction('previoustrack', prev);
+  prefetchNext();
   api.listen(track.ref, ctl.signal).then(
     (info) => {
       if (resolving !== ctl) return;
@@ -463,9 +479,8 @@ function start(queue: readonly ListenTrack[], index: number, auto = false, posit
     },
     (e: unknown) => {
       if (isAbort(e) || resolving !== ctl) return;
-      if (auto && hasNext(state)) return void start(state.queue, state.index + 1, true);
-      set({ phase: 'error', error: errorMessage(e) });
-      a.pause();
+      sourceError = errorMessage(e);
+      if (state.phase === 'error') set({ error: sourceError });
     },
   );
 }
@@ -485,7 +500,8 @@ function refreshInfo() {
 
 /** Warm the next files on the Hub one at a time while playback can continue. */
 function prefetchNext() {
-  if (state.phase !== 'playing' || state.repeat === 'one') {
+  prefetchIosNext();
+  if ((state.phase !== 'playing' && !(IOS_BROWSER && listenBusy())) || (state.repeat === 'one' && !onWave())) {
     stopPrefetch();
     return;
   }
@@ -502,7 +518,7 @@ function prefetchNext() {
   if (prefetching?.key === key) return;
   stopPrefetch();
   for (const ref of localPrefetched.keys()) {
-    if (!refs.includes(ref)) localPrefetched.delete(ref);
+    if (!refs.includes(ref) && ref !== iosPrefetch?.ref) localPrefetched.delete(ref);
   }
   if (!refs.length) return;
   const plan = { key, controller: new AbortController() };
@@ -513,7 +529,7 @@ function prefetchNext() {
       if (signal.aborted) return;
       try {
         if (library) {
-          if (!localPrefetched.has(ref)) await prefetchLocal(ref, quality, signal);
+          if (!IOS_BROWSER && !localPrefetched.has(ref)) await prefetchLocal(ref, quality, signal);
         } else await api.listen(ref, signal, true, quality);
       } catch {
         // A background failure is retried by the player if it reaches this track.
@@ -524,6 +540,28 @@ function prefetchNext() {
   prefetchRequest = prefetchRequest.then(async () => {
     if (!signal.aborted) await Promise.all([warm(true), warm(false)]);
   });
+}
+
+/** iOS can switch the same media element to a complete file without opening a new network stream at track end. */
+function prefetchIosNext() {
+  if (!IOS_BROWSER) return;
+  const ref = (state.repeat === 'one' && !onWave() ? undefined : state.queue[state.index + 1]?.ref)
+    ?? (state.repeat === 'all' && !onWave() ? state.queue[0]?.ref : undefined);
+  const quality: 'mobile-aac' | undefined = saveData ? 'mobile-aac' : undefined;
+  if (iosPrefetch && ref === iosPrefetch.ref && quality === iosPrefetch.quality) return;
+  stopIosPrefetch();
+  if (!ref || !listenBusy() || localPrefetched.has(ref)) return;
+  const controller = new AbortController();
+  const request = { ref, quality, controller };
+  iosPrefetch = request;
+  void prefetchLocal(ref, quality, controller.signal).catch(() => {
+    if (iosPrefetch === request) iosPrefetch = null;
+  });
+}
+
+function stopIosPrefetch() {
+  iosPrefetch?.controller.abort();
+  iosPrefetch = null;
 }
 
 function stopPrefetch() {
@@ -862,6 +900,7 @@ export function markOwn(ref: string) {
 
 /** off → all → one → off. */
 export function cycleRepeat() {
+  if (onWave()) return;
   setModes({ repeat: state.repeat === 'off' ? 'all' : state.repeat === 'all' ? 'one' : 'off' });
   prefetchNext();
 }
@@ -992,6 +1031,7 @@ export function stopListening() {
   resolving?.abort();
   resolving = null;
   stopPrefetch();
+  stopIosPrefetch();
   localPrefetched.clear();
   pendingSeek = 0;
   if (audio) {
@@ -1037,6 +1077,7 @@ hubEvents.on('library', (event) => {
   const refs = event.replaced_refs;
   if (!refs?.length) return;
   stopPrefetch();
+  if (iosPrefetch && refs.includes(iosPrefetch.ref)) stopIosPrefetch();
   for (const ref of refs) localPrefetched.delete(ref);
   const currentSong = state.info?.nd_song_id ?? state.track?.nd_song_id;
   if (state.track && (refs.includes(state.track.ref) || (currentSong && refs.includes(`nd:${currentSong}`)))) {

@@ -41,6 +41,8 @@ interface Session {
   inFlight: PlayEventIn[];
   busy: boolean;
   again: boolean;
+  retry?: ReturnType<typeof setTimeout>;
+  exhausted?: boolean;
 }
 
 let session: Session | null = null;
@@ -181,9 +183,13 @@ function newTracks(s: Session, list: readonly ListenTrack[]) {
 subscribeListen(() => {
   const s = session;
   const st = getListenState();
-  if (!s || st.context !== s.context || !st.track || !visit(s, st.track)) return;
-  persistWave();
-  queueMicrotask(() => { if (session === s) void ask(); });
+  if (!s) return;
+  if (st.context !== s.context || !st.track) return end();
+  const moved = visit(s, st.track);
+  if (moved) persistWave();
+  if (moved || (st.phase === 'ended' && !s.busy && !s.retry && !s.exhausted)) {
+    queueMicrotask(() => { if (session === s) void ask(); });
+  }
 });
 
 /** Starts the user's own wave, or one from a track or an artist («Волна по треку»). `origin` — where it was started
@@ -193,7 +199,11 @@ export async function startWave(seed: WaveSeedIn | null | undefined, origin: Wav
   starting = seedKey(seed);
   emit();
   try {
-    const w = await api.waveStart({ seed: seed ?? null, origin, client: EMBEDDED ? 'pwa-app' : 'pwa' });
+    let w = await api.waveStart({ seed: seed ?? null, origin, client: EMBEDDED ? 'pwa-app' : 'pwa' });
+    while (!w.tracks.length && w.pending) {
+      await new Promise((resolve) => setTimeout(resolve, RETRY_MS));
+      w = await api.waveNext(w.session_id, { played: [], queued: [], visited: [] });
+    }
     if (!w.tracks.length) {
       toastError('Волна пока пустая: попробуйте чуть позже');
       return false;
@@ -208,8 +218,11 @@ export async function startWave(seed: WaveSeedIn | null | undefined, origin: Wav
     remember(s, w);
     const tracks = w.tracks.map(listenTrack);
     // A wave is a new list even when its seed is already playing; listen() would only toggle pause.
-    session = s;
+    end();
     listenAll(tracks, { shuffle: false, context: s.context });
+    session = s;
+    visit(s, tracks[0]);
+    void ask();
     return true;
   } catch (e) {
     toastError(errorMessage(e));
@@ -228,6 +241,8 @@ async function ask() {
     s.again = true;
     return;
   }
+  clearTimeout(s.retry);
+  s.retry = undefined;
   s.busy = true;
   const played = s.pending.splice(0, 500);
   s.inFlight = played;
@@ -242,12 +257,20 @@ async function ask() {
     if (s.unreported.size || s.pending.length) s.again = true;
     remember(s, w);
     const next = newTracks(s, w.tracks.map(listenTrack));
-    if (next.length) replaceUpcoming(next);
-    else if (w.pending && !s.again) setTimeout(() => { if (session === s) void ask(); }, RETRY_MS);
+    // Keep the prefetched track first if the Hub still recommends it.
+    const current = getListenState();
+    const first = next.findIndex((t) => t.ref === current.queue[current.index + 1]?.ref);
+    if (first > 0) next.unshift(...next.splice(first, 1));
+    s.exhausted = !next.length && !w.pending;
+    if (next.length || !w.pending) replaceUpcoming(next);
+    if (w.pending && next.length < 2 && !s.again) retry(s);
   } catch (e) {
     if (session === s && e instanceof ApiError && e.status === 404) {
       end(); // the session is over (a day without it): the queue plays out
-    } else s.pending.unshift(...played); // offline: with the next call
+    } else {
+      s.pending.unshift(...played);
+      if (session === s && !s.again) retry(s);
+    }
   } finally {
     s.inFlight = [];
     persistWave();
@@ -259,7 +282,17 @@ async function ask() {
   }
 }
 
+function retry(s: Session) {
+  s.retry = setTimeout(() => {
+    s.retry = undefined;
+    if (session === s) void ask();
+  }, RETRY_MS);
+}
+
+window.addEventListener('online', () => { if (session?.retry) void ask(); });
+
 function end() {
+  clearTimeout(session?.retry);
   session = null;
   emit();
 }

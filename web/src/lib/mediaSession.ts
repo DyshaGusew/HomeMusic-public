@@ -1,3 +1,9 @@
+/** Ask browsers that support Audio Session for the music playback category. */
+export function usePlaybackAudioSession() {
+  const session = (navigator as Navigator & { audioSession?: { type: string } }).audioSession;
+  try { if (session && session.type !== 'playback') session.type = 'playback'; } catch { /* browser-dependent */ }
+}
+
 /** Connect the web player to system playback controls and headset buttons. */
 export function setNowPlaying(track: {
   title: string;

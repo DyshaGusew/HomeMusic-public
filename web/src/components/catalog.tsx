@@ -96,6 +96,7 @@ export function TrackRow({
   number,
   showCover = true,
   showAlbum = false,
+  prefetch = true,
   link = true,
   onPlay,
   onListen,
@@ -106,6 +107,7 @@ export function TrackRow({
   number?: number;
   showCover?: boolean;
   showAlbum?: boolean;
+  prefetch?: boolean;
   link?: boolean;
   /** Plays with context in the app's player (the rest of the album or list); by default the track alone. */
   onPlay?: () => void;
@@ -124,7 +126,7 @@ export function TrackRow({
   const playing = phase === 'playing' || waiting;
   const rowRef = useRef<HTMLDivElement>(null);
   // on screen: the Hub picks the file in the background, so a tap starts at once
-  useEffect(() => (rowRef.current && !track.owned ? watchOnScreen(rowRef.current, track.ref) : undefined), [track.ref, track.owned]);
+  useEffect(() => (prefetch && rowRef.current && !track.owned ? watchOnScreen(rowRef.current, track.ref) : undefined), [prefetch, track.ref, track.owned]);
   const download = async () => {
     setBusy(true);
     await downloadRef(track.ref);
@@ -172,7 +174,7 @@ export function TrackRow({
   return (
     <div ref={rowRef} className={cx('flex min-h-16 items-center gap-3 pl-4 pr-1', rowPlays && 'group/track transition-colors hover:bg-fg/5 focus-within:bg-fg/5')}>
       {!track.owned ? (
-        <button type="button" onClick={listenHere} onPointerDown={() => touchTrack(track.ref)} className={rowClass} aria-label={rowPlays ? playLabel : `Послушать «${track.title}»`}>
+        <button type="button" onClick={listenHere} onPointerDown={prefetch ? () => touchTrack(track.ref) : undefined} className={rowClass} aria-label={rowPlays ? playLabel : `Послушать «${track.title}»`}>
           {body}
         </button>
       ) : link && track.album_ref ? (

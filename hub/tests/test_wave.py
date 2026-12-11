@@ -414,6 +414,51 @@ async def test_fast_skips_exclude_previously_offered_tracks_for_the_whole_wave(e
     assert not set(skipped + first[:1]).intersection(t["ref"] for t in response.json()["tracks"])
 
 
+async def test_track_wave_can_refill_after_skips_without_play_events(env, monkeypatch) -> None:
+    c = env["client"]
+    seed = tr(6000)
+    monkeypatch.setattr(wave, "catalog_track", lambda ref: _track(seed))
+    similar = [tr(6001), tr(6002)]
+    fresh = [tr(6003 + i) for i in range(10)]
+    sources = fake_sources(monkeypatch, similar, fresh)
+    w = (await c.post("/api/wave/start", json={"seed": {"ref": seed.ref}})).json()
+    sid = w["session_id"]
+    endpoint = f"/api/wave/{sid}/next"
+    first = [t["ref"] for t in w["tracks"]]
+
+    empty = (await c.post(endpoint, json={"visited": first})).json()
+    assert empty["tracks"] == [] and empty["pending"]
+    await wave.settle(sid)
+    resumed = (await c.post(endpoint, json={})).json()
+    assert len(resumed["tracks"]) == wave.BATCH
+    assert {t["ref"] for t in resumed["tracks"]} <= {t.ref for t in fresh}
+    assert set(sources["radio"]) & {t.ref for t in similar}
+
+
+async def _track(track: CatalogTrack) -> CatalogTrack:
+    return track
+
+
+async def test_daily_repeat_limit_applies_to_a_track_seed_and_its_catalog_copy(env, monkeypatch) -> None:
+    c = env["client"]
+    seed = tr(6100)
+    copy = seed.model_copy(update={"ref": "dz:6101", "id": "6101"})
+    monkeypatch.setattr(wave, "catalog_track", lambda ref: _track(seed))
+    others = [tr(6150 + i) for i in range(10)]
+    fake_sources(monkeypatch, [copy, *others])
+    start = {"seed": {"ref": seed.ref}}
+
+    for _ in range(2):
+        w = (await c.post("/api/wave/start", json=start)).json()
+        assert w["tracks"][0]["ref"] == seed.ref
+        response = await c.post(f"/api/wave/{w['session_id']}/next", json={"played": [ev("start", seed.ref)]})
+        assert response.status_code == 200
+
+    tracks = (await c.post("/api/wave/start", json=start)).json()["tracks"]
+    assert len(tracks) == wave.BATCH
+    assert {t["ref"] for t in tracks} <= {t.ref for t in others}
+
+
 async def test_dislikes_during_the_wave_keep_tracks_and_artists_out(env, monkeypatch) -> None:
     c = env["client"]
     await history(env["admin"])

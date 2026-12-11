@@ -18,9 +18,8 @@ after every action.
   background (one lock per session). A pool running low is refilled from the radios of the next seeds.
 - Tracks play as a stream from the Hub (their files are prefetched); one played to its end is downloaded quietly,
   as an economy import downloads a track once listened to (a ♥ downloads it anyway: the clients' ♥).
-- For the admin's analytics (INSIGHTS.md 6.2–6.4) a session keeps where and by what client it was started, and every
-  track handed out goes to `wave_items`; a session not asked for `KEEP` has its heavy state cleared to a summary,
-  the row stays. The wave itself never reads any of it.
+- Every track handed out goes to `wave_items` (INSIGHTS.md 6.2–6.4). Together with play events it identifies tracks
+  for the per-user daily repeat limit. A session not asked for `KEEP` has its heavy state cleared to a summary.
 """
 
 from __future__ import annotations
@@ -31,12 +30,13 @@ import math
 import random
 import time
 import uuid
+from collections import Counter
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -85,6 +85,8 @@ EMBED_NEW = 60  # new candidates without a vector whose previews go to the embed
 VECTORS_TOP = 80  # best candidates whose vectors are asked for the session's sound centers
 ASK_AGAIN_S = 60  # a vector the embedder did not have is asked again after this
 REFILL_SEEDS = 3
+MAX_DAILY_STARTS = 2
+MAX_EMPTY_REFILLS = 3
 
 
 class WaveError(Exception):
@@ -112,6 +114,36 @@ def cand_of(d: dict[str, Any]) -> build.Cand:
 
 def fp_of(c: build.Cand) -> str:
     return fingerprint(c.track.artist, c.track.title)
+
+
+def _playback_keys(ref: str | None, song_id: str | None, fp: str | None, isrc: str | None) -> set[str]:
+    return {key for key in (ref, f"nd:{song_id}" if song_id else None,
+                            f"song:{fp}" if fp else None, f"isrc:{isrc.upper()}" if isrc else None) if key}
+
+
+async def _daily_repeat_limit(s: AsyncSession, user_id: int) -> set[str]:
+    """Track identities already started twice in waves today, across the user's sessions."""
+    from app.insights.analytics import bounds, local
+
+    now = utcnow()
+    tz = get_settings().timezone
+    today = local(now, tz).date()
+    begin, stop = bounds(today, today, tz)
+    rows = (await s.execute(
+        select(PlayEvent.ref, PlayEvent.nd_song_id, PlayEvent.track_metadata, WaveItem.artist, WaveItem.title)
+        .outerjoin(WaveItem, and_(WaveItem.session_id == func.substr(PlayEvent.context, len("wave:") + 1),
+                                  PlayEvent.ref == WaveItem.ref, PlayEvent.user_id == WaveItem.user_id))
+        .where(PlayEvent.user_id == user_id, PlayEvent.context.like("wave:%"), PlayEvent.kind == "start",
+               PlayEvent.target_type == "track", PlayEvent.ts >= begin, PlayEvent.ts < stop, PlayEvent.ts <= now)
+    ))
+    counts: Counter[str] = Counter()
+    for ref, song_id, metadata, artist, title in rows:
+        metadata = metadata or {}
+        artist = artist or metadata.get("artist_credit")
+        title = title or metadata.get("title")
+        fp = fingerprint(artist, title) if artist and title else None
+        counts.update(_playback_keys(ref, song_id, fp, metadata.get("isrc")))
+    return {key for key, count in counts.items() if count >= MAX_DAILY_STARTS}
 
 
 @dataclass
@@ -146,6 +178,7 @@ class State:
     neg: list[str] = field(default_factory=list)  # ... of its early skips and dislikes
     radios: list[str] = field(default_factory=list)  # refs whose session radio was asked
     seeds_used: list[str] = field(default_factory=list)  # taste keys the refill took radios of
+    continuation_seeds: set[str] = field(default_factory=set)  # offered tracks used to extend a depleted pool
     started: int = 0
     started_familiar: int = 0
     started_liked: int = 0
@@ -161,6 +194,7 @@ class State:
                 "played": [p.__dict__ for p in self.played], "heard": sorted(self.heard), "offered": self.offered,
                 "skips": self.skips,
                 "pos": self.pos, "neg": self.neg, "radios": self.radios, "seeds_used": self.seeds_used,
+                "continuation_seeds": sorted(self.continuation_seeds),
                 "started": self.started, "started_familiar": self.started_familiar,
                 "started_liked": self.started_liked, "downloads": self.downloads,
                 "gens": self.gens, "seed_artist": self.seed_artist, "chart": self.chart}
@@ -173,6 +207,7 @@ class State:
                  space=d.get("space"), skips=dict(d.get("skips") or {}),
                  pos=list(d.get("pos") or []), neg=list(d.get("neg") or []),
                  radios=list(d.get("radios") or []), seeds_used=list(d.get("seeds_used") or []),
+                 continuation_seeds=set(d.get("continuation_seeds") or []),
                  started=int(d.get("started") or 0), started_familiar=int(d.get("started_familiar") or 0),
                  started_liked=int(d.get("started_liked") or 0),
                  downloads=list(d.get("downloads") or []), gens=dict(d.get("gens") or {}),
@@ -203,6 +238,7 @@ class Runtime:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     tasks: set[asyncio.Task] = field(default_factory=set)
     refilling: bool = False
+    empty_refills: int = 0
     # a session of another kind (the smart shuffle, app.mixes.smart) keeps its state in its own row, and a track
     # played to its end is not downloaded for it
     save: Callable[[str, Runtime], Awaitable[None]] | None = None
@@ -236,9 +272,10 @@ async def _runtime(sid: str, user: User) -> Runtime:
                 raise WaveError(404, "Волна закончилась: запустите новую")
             rt = Runtime(user_id=user.id, mode=row.mode, state=State.load(row.state_json or {}))
             if "offered" not in (row.state_json or {}):
-                rt.state.offered.update((await s.execute(
-                    select(WaveItem.ref, WaveItem.fingerprint).where(WaveItem.session_id == sid)
-                )).tuples().all())
+                rows = (await s.execute(
+                    select(WaveItem.ref, WaveItem.artist, WaveItem.title).where(WaveItem.session_id == sid)
+                ))
+                rt.state.offered.update((ref, fingerprint(artist, title)) for ref, artist, title in rows)
                 rt.state.offered.update((ref, fp_of(c)) for ref, c in rt.state.out.items())
             if "seen" not in (row.state_json or {}):
                 # Legacy state has no event ledger. Preserve its already-saved learning
@@ -438,9 +475,9 @@ async def _late(sid: str, rt: Runtime, task: asyncio.Task) -> None:
         log.exception("wave %s: a late source failed", sid)
 
 
-def _refill(sid: str, rt: Runtime) -> None:
+def _refill(sid: str, rt: Runtime, *, depleted: bool = False) -> None:
     """The pool runs low: the radios of the next seeds, in the background."""
-    if rt.refilling or rt.profile is None:
+    if rt.refilling or rt.profile is None or rt.empty_refills >= MAX_EMPTY_REFILLS:
         return
     if rt.state.chart:
         return _refill_chart(sid, rt, rt.state.chart)
@@ -455,23 +492,44 @@ def _refill(sid: str, rt: Runtime) -> None:
         chosen = pool[:REFILL_SEEDS]
         rt.state.seeds_used.extend(t.key for t in chosen)
     gens = {} if v2 else refill_generators(rt.profile, rt.state)
-    if not gens and not v2:
+    continuation: list[CatalogTrack] = []
+    if depleted:
+        # A track wave can start with no taste seeds. Explore the radios of other
+        # tracks it has offered, even if a quick skip never produced a start event.
+        st = rt.state
+        offered = [c.track for c in [*st.out.values(), *st.pool.values()] if c.track.ref in st.offered]
+        offered.extend(CatalogTrack.model_validate(p.track) for p in reversed(st.played) if p.track)
+        used = st.continuation_seeds | set(st.radios)
+        for track in offered:
+            if track.ref in used:
+                continue
+            used.add(track.ref)
+            continuation.append(track)
+            if len(continuation) == REFILL_SEEDS:
+                break
+    if not gens and not chosen and not continuation:
         return
     rt.refilling = True
 
     async def run() -> None:
         try:
             current = gens
-            if v2:
+            if chosen:
                 from app.mixes.taste_select import enrich_selected
                 enriched = await enrich_selected(profile, chosen)
                 all_gens = build.generators(profile, enriched) if enriched else {}
                 current = {k: all_gens[k] for k in ("ytm_radio", "lastfm_similar") if k in all_gens}
-            results = await build.run_generators(current)
+            results, radios = await asyncio.gather(
+                build.run_generators(current),
+                asyncio.gather(*(build.run_generators({SESSION_RADIO: lambda t=t: radio_of(t)}) for t in continuation)),
+            )
             async with rt.lock:
-                await absorb(rt, results)
+                added = await absorb(rt, results + [r for result in radios for r in result])
+                rt.state.continuation_seeds.update(t.ref for t in continuation)
+                rt.empty_refills = 0 if added else rt.empty_refills + 1
                 await (rt.save or _save)(sid, rt)
         except Exception:
+            rt.empty_refills += 1
             log.exception("wave %s: refill failed", sid)
         finally:
             rt.refilling = False
@@ -500,9 +558,11 @@ def _refill_chart(sid: str, rt: Runtime, chart_id: str) -> None:
             gens.pop(CHART)  # the chart itself is in the pool already
             results = await build.run_generators(gens)
             async with rt.lock:
-                await absorb(rt, results)
+                added = await absorb(rt, results)
+                rt.empty_refills = 0 if added else rt.empty_refills + 1
                 await (rt.save or _save)(sid, rt)
         except Exception:
+            rt.empty_refills += 1
             log.exception("wave %s: refill of chart %s failed", sid, chart_id)
         finally:
             rt.refilling = False
@@ -648,7 +708,7 @@ def value(c: build.Cand, st: State, vectors: dict[str, list[float]], pos: list[f
 
 def pick(st: State, p: Profile, mode: str, vectors: dict[str, list[float]], n: int = BATCH,
          queued: set[str] = frozenset(), first: build.Cand | None = None,
-         values: dict[str, float] | None = None) -> list[build.Cand]:
+         values: dict[str, float] | None = None, repeat_limit: set[str] = frozenset()) -> list[build.Cand]:
     """The next `n`: the best by `value` keeping the mode's familiar share (and ~`LIKED_SHARE` ♥ outside discover),
     an artist at most once in `ARTIST_GAP` tracks (counting the played ones; the artist of a wave by an artist —
     once in `SEED_ARTIST_GAP`); with nothing else left, the gap gives way (never the same artist twice in a
@@ -656,8 +716,14 @@ def pick(st: State, p: Profile, mode: str, vectors: dict[str, list[float]], n: i
     `values` gets the `value` of every candidate ranked, by ref (the analytics of `wave_items`)."""
     pos = _weighted_center(st.positive_weights, vectors) if st.taste_model == "v2" else _center(st.pos, vectors)
     neg = None if st.taste_model == "v2" else _center(st.neg, vectors)
-    pool = [c for c in [*st.out.values(), *st.pool.values()]
-            if c is not first and fp_of(c) not in st.heard and not _disliked(c, p)]
+    def eligible(c: build.Cand) -> bool:
+        fp = fp_of(c)
+        return (fp not in st.heard and not _disliked(c, p)
+                and not (repeat_limit and _playback_keys(c.track.ref, c.nd_song_id, fp, c.track.isrc) & repeat_limit))
+
+    if first is not None and not eligible(first):
+        first = None
+    pool = [c for c in [*st.out.values(), *st.pool.values()] if c is not first and eligible(c)]
     vals = {id(c): value(c, st, vectors, pos, neg, c.track.ref in queued) for c in pool}
     if values is not None:
         values.update((c.track.ref, vals[id(c)]) for c in pool)
@@ -1132,6 +1198,8 @@ async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, or
                 else generators(profile, seed_track, seed_artist, seeds))
         await _gather(sid, rt, list(gens.items()), lambda: len(rt.state.pool) >= 2 * BATCH)
         tracks = await _hand_out(sid, rt, set(), first, early=client == "pwa")
+        if not tracks:
+            _refill(sid, rt, depleted=True)
         pending = bool(rt.tasks)
     return Batch(sid, title_of(seed_json), mode, seed_json, tracks, pending)
 
@@ -1156,9 +1224,12 @@ async def next_batch(user: User, sid: str, played: list[Any], queued: list[str],
         await learn(sid, rt, events)
         st = rt.state
         st.heard.update(st.offered[ref] for ref in visited if ref in st.offered)
-        if st.pool_size() < POOL_LOW:
-            _refill(sid, rt)
+        offered_before = len(st.offered)
         tracks = await _hand_out(sid, rt, {q for q in queued if q in st.out})
+        if len(st.offered) > offered_before:
+            rt.empty_refills = 0
+        if st.pool_size() < POOL_LOW or len(tracks) < BATCH:
+            _refill(sid, rt, depleted=len(tracks) < BATCH)
         pending = bool(rt.tasks)
     return Batch(sid, title_of(seed_json), rt.mode, seed_json, tracks, pending, recorded)
 
@@ -1179,8 +1250,10 @@ async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand |
                     del pool[ref]
         _session_weights(st, rt.profile)
     values: dict[str, float] = {}
+    async with session_scope() as s:
+        repeat_limit = await _daily_repeat_limit(s, rt.user_id)
     candidates = pick(st, rt.profile, rt.mode, await _vectors(rt), n=2 * BATCH,
-                      queued=queued, first=first, values=values)
+                      queued=queued, first=first, values=values, repeat_limit=repeat_limit)
     # Check substitutes alongside the preferred tracks. A slow source must not
     # keep a ready one out of the queue.
     checks = {asyncio.create_task(listen.prepare_wave_file(c.track.ref)): c.track.ref for c in candidates}
@@ -1218,8 +1291,6 @@ async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand |
         st.pool.pop(c.track.ref, None)
         st.out[c.track.ref] = c
         st.offered[c.track.ref] = fp_of(c)
-    if unavailable and st.pool_size() < POOL_LOW:
-        _refill(sid, rt)
     await _save(sid, rt)
     try:  # its own transaction after the state's: a failure here never costs the wave its answer or its state
         async with session_scope() as s:

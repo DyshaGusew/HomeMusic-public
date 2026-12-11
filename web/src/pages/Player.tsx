@@ -166,11 +166,11 @@ export function PlayerPage() {
         </button>
         <IconButton icon="next" label="Следующий трек" onClick={() => void next()} disabled={!canNext} size={30} className="h-14 w-14" />
         <IconButton
-          icon={repeat === 'one' ? 'repeat1' : 'repeat'}
-          label={repeat === 'off' ? 'Повтор выключен' : repeat === 'all' ? 'Повтор очереди' : 'Повтор трека'}
-          disabled={onWave && repeat !== 'one'}
+          icon={!onWave && repeat === 'one' ? 'repeat1' : 'repeat'}
+          label={onWave || repeat === 'off' ? 'Повтор выключен' : repeat === 'all' ? 'Повтор очереди' : 'Повтор трека'}
+          disabled={onWave}
           onClick={cycleRepeat}
-          className={repeat !== 'off' ? '!text-accent' : 'text-muted'}
+          className={!onWave && repeat !== 'off' ? '!text-accent' : 'text-muted'}
         />
       </div>
 

@@ -541,7 +541,7 @@ class WaveSession(Base):
 
 
 class WaveItem(Base):
-    """A track a wave handed out (INSIGHTS.md 6.4), once per session: analytics only, the wave never reads it."""
+    """A track a wave handed out (INSIGHTS.md 6.4), once per session."""
 
     __tablename__ = "wave_items"
     __table_args__ = (UniqueConstraint("session_id", "ref", name="uq_wave_items_session_ref"),)

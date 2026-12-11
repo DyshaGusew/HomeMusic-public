@@ -1080,18 +1080,29 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<boolea
   }
   if (p === '/api/search') {
     const q = (url.searchParams.get('q') ?? '').toLowerCase();
+    const lyricsFallback = q.includes('пожелай мне');
     const artists = ARTISTS.filter((a) => a.name.toLowerCase().includes(q) || q.length < 3);
     return (
       send(res, 200, {
         library: libTracks.filter((t) => t.title.toLowerCase().includes(q) || t.artist.toLowerCase().includes(q)).map(libTrackOut),
         artists,
-        albums: RELEASES.map((_, i) => albumOut(i)).slice(0, 6),
-        tracks: searchTracks().slice(0, SEARCH_PAGE),
-        tracks_next: SEARCH_PAGE,
+        albums: lyricsFallback ? [] : RELEASES.map((_, i) => albumOut(i)).slice(0, 6),
+        tracks: lyricsFallback ? [] : searchTracks().slice(0, SEARCH_PAGE),
+        tracks_next: lyricsFallback ? null : SEARCH_PAGE,
         errors: q.includes('err') ? ['Deezer недоступен, показаны результаты hitmoz'] : [],
+        lyrics_fallback: lyricsFallback,
       }),
       true
     );
+  }
+  if (p === '/api/search/lyrics') {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no' });
+    const track = { ...trackOut(2, 1), title: 'Группа крови', artist: 'Кино', artists: ['Кино'] };
+    const match = { id: 'kino|gruppa krovi', artist: track.artist, title: track.title, track };
+    res.write(`event: result\ndata: ${JSON.stringify(match)}\n\n`);
+    await delay(700);
+    if (!res.destroyed) res.end('event: done\ndata: {"unavailable":false}\n\n');
+    return true;
   }
   if (p === '/api/search/tracks') {
     const q = (url.searchParams.get('q') ?? '').toLowerCase();

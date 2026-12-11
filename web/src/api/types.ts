@@ -351,6 +351,7 @@ export interface SearchHistoryOut {
 }
 
 export interface SearchOut {
+  lyrics_fallback: boolean;
   library: LibTrackOut[];
   artists: CatalogArtist[];
   albums: AlbumOut[];

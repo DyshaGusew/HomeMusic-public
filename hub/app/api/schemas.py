@@ -329,6 +329,7 @@ class NewReleasesOut(BaseModel):
 
 
 class SearchOut(BaseModel):
+    lyrics_fallback: bool = False
     library: list[LibTrackOut] = []
     artists: list[CatalogArtist] = []
     albums: list[AlbumOut] = []

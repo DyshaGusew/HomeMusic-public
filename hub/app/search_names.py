@@ -51,6 +51,14 @@ def name_score(query: tuple[str, ...], *fields: str) -> float:
     return sum(scores) / len(scores) + (0.12 if exact_field else 0)
 
 
+def exact_name(query: tuple[str, ...], title: str, *artists: str) -> bool:
+    """A complete title, optionally combined with the artist in either order."""
+    name = words(title)
+    if query == name:
+        return True
+    return any(query in (name + artist, artist + name) for value in artists if (artist := words(value)))
+
+
 def alternatives(query: str) -> list[str]:
     romanized = " ".join(words(query))
     raw_words = re.findall(r"[^\W_]+", query)

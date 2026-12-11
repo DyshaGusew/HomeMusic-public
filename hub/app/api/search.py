@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from typing import Literal
 
@@ -10,8 +11,9 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import delete, or_, select
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sse_starlette.sse import EventSourceResponse
 
-from app import listen
+from app import listen, lyrics_search
 from app.api.library import track_out
 from app.api.schemas import (
     ProviderSearchOut,
@@ -31,7 +33,7 @@ from app.matching.normalize import has_cyrillic
 from app.matching.select import rank_candidates
 from app.models import SearchHistory, Track, User, utcnow
 from app.providers.base import TrackQuery
-from app.search_names import alternatives, name_score, primary_query, words
+from app.search_names import alternatives, exact_name, name_score, primary_query, words
 from app.services import svc
 
 log = logging.getLogger(__name__)
@@ -199,7 +201,27 @@ async def search(q: str = Query(min_length=1, max_length=512), user: User = Depe
     out.artists = res.artists
     out.albums = await annotate_albums(s, res.albums, user.id)
     out.tracks = await annotate_tracks(s, res.tracks, user.id)
+    query = words(q)
+    out.lyrics_fallback = len(q) <= 240 and len(query) >= 2 and not (
+        any(exact_name(query, t.title, t.artist) for t in library)
+        or any(exact_name(query, t.title, t.artist, *t.artists) for t in res.tracks)
+        or any(exact_name(query, a.title, a.artist) for a in res.albums)
+        or any(exact_name(query, a.name) for a in res.artists)
+    )
     return out
+
+
+@router.get("/lyrics")
+async def search_lyrics(q: str = Query(min_length=3, max_length=240), user: User = Depends(current_user)):
+    """Stream playable catalog matches and artist/title pairs found by lyric fragment."""
+    async def stream():
+        if len(words(q)) < 2:
+            yield {"event": "done", "data": "{}"}
+            return
+        async for event, data in lyrics_search.search(q.strip(), user.id):
+            yield {"event": event, "data": json.dumps(data, ensure_ascii=False)}
+
+    return EventSourceResponse(stream(), headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
 
 def _unique(tracks: list[CatalogTrack]) -> list[CatalogTrack]:

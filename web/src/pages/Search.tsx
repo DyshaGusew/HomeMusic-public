@@ -119,7 +119,7 @@ export function SearchPage({ initialQuery, initialTab }: { initialQuery: string;
           <RecentSearches onPick={setQ} />
         </>
       ) : tab === 'catalog' ? (
-        <CatalogResults q={dq} />
+        <CatalogResults q={dq} editing={dq !== q.trim()} />
       ) : tab === 'files' ? (
         <ProviderResults q={dq} />
       ) : (
@@ -233,7 +233,7 @@ function restoreMore(q: string, first: SearchOut | undefined): MoreTracks {
 
 /** The search's tracks, more of them as the list is scrolled (GET /api/search/tracks): the next page is asked for
  * when the row `MORE_AT` from the end comes into view, until the catalog has no more. */
-function useMoreTracks(q: string, first: SearchOut | undefined) {
+function useMoreTracks(q: string, first: SearchOut | undefined, autoLoad: boolean) {
   const [st, setSt] = useState(() => restoreMore(q, first));
   const ctl = useRef<AbortController | null>(null);
   let cur = st;
@@ -267,7 +267,7 @@ function useMoreTracks(q: string, first: SearchOut | undefined) {
   };
 
   // the row MORE_AT from the end (the last one in a short list) is watched; when the list grows, the next one is
-  const trigger = cur.next !== null && !cur.loading && !cur.failed ? Math.max(0, tracks.length - MORE_AT) : -1;
+  const trigger = autoLoad && cur.next !== null && !cur.loading && !cur.failed ? Math.max(0, tracks.length - MORE_AT) : -1;
   const sentinel = useRef<HTMLDivElement>(null);
   const loadRef = useRef(loadMore);
   loadRef.current = loadMore;
@@ -290,12 +290,20 @@ function useMoreTracks(q: string, first: SearchOut | undefined) {
   return { tracks, trigger, sentinel, loading: cur.loading, failed: cur.failed, loadMore };
 }
 
-function CatalogResults({ q }: { q: string }) {
+function CatalogResults({ q, editing }: { q: string; editing: boolean }) {
+  const [expandedQuery, setExpandedQuery] = useState('');
+  const [lyricQuery, setLyricQuery] = useState('');
   const res = useAsync((s) => api.search(q, s).then((out) => ({ q, out })), [q]);
   const fresh = res.data?.q === q ? res.data.out : peekCache<SearchOut>(withQuery('/api/search', { q }));
   // while a new search loads, the results of the previous one stay on screen
   const [dataQ, data] = fresh ? [q, fresh] : res.data ? [res.data.q, res.data.out] : [q, undefined];
-  const more = useMoreTracks(dataQ, data);
+  const findLyrics = dataQ === q && (data?.lyrics_fallback === true || lyricQuery === q);
+  const offerLyrics = dataQ === q && !findLyrics && q.length <= 240 && (q.match(/[\p{L}\p{N}]+/gu)?.length ?? 0) >= 2;
+  const lyricsButton = offerLyrics && !editing
+    ? <Button small variant="ghost" onClick={() => setLyricQuery(q)}>Искать по тексту</Button>
+    : null;
+  const compact = findLyrics && expandedQuery !== q;
+  const more = useMoreTracks(dataQ, data, !compact);
   const artistsRow = useRememberScrollX(`search:${q}:artists`);
   const albumsRow = useRememberScrollX(`search:${q}:albums`);
   if (res.loading && !data) return <SkeletonRows n={8} />;
@@ -309,7 +317,7 @@ function CatalogResults({ q }: { q: string }) {
           <Notice>{data.errors.join('. ')}</Notice>
         </div>
       )}
-      {empty && (
+      {empty && !findLyrics && (
         <Empty icon="search" title="Ничего не найдено" text="Попробуйте другое написание или поищите среди файлов в источниках." />
       )}
 
@@ -348,13 +356,18 @@ function CatalogResults({ q }: { q: string }) {
 
       {more.tracks.length > 0 && (
         <section aria-label="Треки">
-          <SectionTitle>Треки</SectionTitle>
-          {more.tracks.map((t, i) => (
+          <SectionTitle right={lyricsButton}>Треки</SectionTitle>
+          {(compact ? more.tracks.slice(0, 5) : more.tracks).map((t, i) => (
             <div key={t.ref}>
               {i === more.trigger && <div ref={more.sentinel} aria-hidden />}
-              <TrackRow track={t} showAlbum queue={more.tracks} />
+              <TrackRow track={t} showAlbum queue={more.tracks} prefetch={!findLyrics} />
             </div>
           ))}
+          {compact && (more.tracks.length > 5 || data.tracks_next != null) && (
+            <div className="px-4 pb-2">
+              <Button small variant="ghost" onClick={() => setExpandedQuery(q)}>Все результаты каталога</Button>
+            </div>
+          )}
           {more.loading && (
             <div className="flex justify-center py-4 text-muted" role="status" aria-label="Загружаю ещё">
               <Spinner size={20} />
@@ -370,7 +383,72 @@ function CatalogResults({ q }: { q: string }) {
           )}
         </section>
       )}
+      {!more.tracks.length && lyricsButton && <div className="px-4 pb-2">{lyricsButton}</div>}
+      {findLyrics && !editing && <LyricsResults key={q} q={q} />}
     </div>
+  );
+}
+
+interface LyricMatch {
+  id: string;
+  artist: string;
+  title: string;
+  track: TrackOut | null;
+}
+
+function LyricsResults({ q }: { q: string }) {
+  const [rows, setRows] = useState<LyricMatch[]>([]);
+  const [status, setStatus] = useState<'loading' | 'done' | 'error'>('loading');
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    const stream = new EventSource(withQuery('/api/search/lyrics', { q }));
+    stream.addEventListener('result', (event: MessageEvent<string>) => {
+      const row = JSON.parse(event.data) as LyricMatch;
+      setRows((current) => current.some((item) => item.id === row.id) ? current : [...current, row]);
+    });
+    stream.addEventListener('done', (event: MessageEvent<string>) => {
+      stream.close();
+      setStatus(JSON.parse(event.data).unavailable ? 'error' : 'done');
+    });
+    stream.onerror = () => {
+      stream.close();
+      setStatus('error');
+    };
+    return () => stream.close();
+  }, [q, attempt]);
+
+  const queue = useMemo(() => rows.flatMap((row) => row.track ? [row.track] : []), [rows]);
+  useEffect(() => {
+    if (!canPlayAll()) extendQueue(queue.map(listenTrack));
+  }, [queue]);
+
+  return (
+    <section aria-label="По тексту песни">
+      <SectionTitle>По тексту песни</SectionTitle>
+      {rows.map((row) => row.track ? (
+        <TrackRow key={row.id} track={row.track} showAlbum queue={queue} prefetch={false} />
+      ) : (
+        <Link key={row.id} className="flex min-h-14 items-center gap-3 px-4 py-2 hover:bg-fg/5"
+          to={withQuery('/search', { q: `${row.artist} - ${row.title}`, tab: 'files' })}>
+          <div className="min-w-0 flex-1">
+            <div className="truncate text-[15px]">{row.title}</div>
+            <div className="truncate text-sm text-muted">{row.artist}</div>
+          </div>
+          <span className="shrink-0 text-sm text-accent">Найти файл</span>
+        </Link>
+      ))}
+      {status === 'loading' && (
+        <div className="flex items-center gap-2 px-4 py-3 text-sm text-muted" role="status">
+          <Spinner size={16} /> Ищу совпадения в текстах…
+        </div>
+      )}
+      {status === 'done' && !rows.length && <Empty icon="search" title="По тексту ничего не найдено" text="Попробуйте другую строку песни." />}
+      {status === 'error' && <ErrorState text="Поиск по тексту недоступен" onRetry={() => {
+        setRows([]);
+        setStatus('loading');
+        setAttempt((n) => n + 1);
+      }} />}
+    </section>
   );
 }
 
