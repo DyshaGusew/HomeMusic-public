@@ -6,7 +6,7 @@ import re
 from datetime import date
 from typing import Literal
 
-from app.catalog.models import CatalogTrack
+from app.catalog.models import PREVIEW_DURATION_S, CatalogTrack
 from app.config import MatchingCfg
 from app.matching.normalize import (
     _prep,
@@ -90,6 +90,8 @@ def rank_candidates(q: TrackQuery, cands: list[Candidate], cfg: MatchingCfg, *, 
     q_hay = _hay(q.artist, q.title, q.version)
     kept: list[tuple[tuple, Candidate]] = []
     for idx, c in enumerate(cands):
+        if c.duration_s == PREVIEW_DURATION_S:
+            continue
         if not manual and ((q.duration_s and c.duration_s and abs(q.duration_s - c.duration_s) > cfg.duration_tolerance_s)
                            or _rejected(c, q_hay, q_kind, cfg)):
             continue

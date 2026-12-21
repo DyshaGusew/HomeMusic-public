@@ -19,7 +19,7 @@ from app.api.schemas import (
     TasteOnboardingOut,
 )
 from app.auth import current_user
-from app.catalog.models import CatalogArtist, CatalogTrack, split_ref
+from app.catalog.models import PREVIEW_DURATION_S, CatalogArtist, CatalogTrack, split_ref
 from app.config import get_settings
 from app.db import get_session
 from app.jobs.queue import notify
@@ -40,6 +40,8 @@ async def mix_out(s: AsyncSession, mix: Mix, user_id: int) -> MixOut:
     by_ref = {t.ref: t for t in annotated}
     out: list[MixTrackOut] = []
     for i, t in zip(items, tracks, strict=True):
+        if t.duration_s == PREVIEW_DURATION_S:
+            continue
         base = by_ref.get(t.ref)
         d = base.model_dump() if base is not None else {**t.model_dump(), "owned": bool(i.nd_song_id),
                                                         "library_track_id": i.track_id}

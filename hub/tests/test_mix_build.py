@@ -106,6 +106,13 @@ def test_score_adds_generators_sound_and_popularity() -> None:
     assert b.score(sound, w) == pytest.approx(1.0 + 1.5 * 0.5 + 0.2 * 1.0)
 
 
+def test_merge_prefers_full_track_when_preview_arrives_first() -> None:
+    preview = tr(1, "Кино", "Война", duration=30)
+    full = tr(2, "Кино", "Война")
+    merged = b.merge([b.GenResult("ytm_radio", [preview, full])])
+    assert [c.track for c in merged.values()] == [full]
+
+
 def test_merge_joins_the_same_song_from_two_sources() -> None:
     r1 = b.GenResult("ytm_radio", [tr(1, "Кино", "Война"), tr(2)])
     r2 = b.GenResult("lastfm_similar", [tr(3), tr(77, "КИНО", "Война")])  # another Deezer id of the same song
@@ -392,7 +399,7 @@ async def test_build_counts_why_candidates_were_dropped_and_keeps_score_parts(db
     for c in built.active + built.reserve:
         f = c.features()
         assert f["score_parts"]["total"] == c.score and f["score_parts"]["maturity"] is None
-        assert (f["profile"] is not None) == c.track.ref.startswith("dz:") and int(c.track.ref[3:]) < 30 or \
+        assert ((f["profile"] is not None) == c.track.ref.startswith("dz:") and int(c.track.ref[3:]) < 30) or \
             f["profile"] is None
     own = next(c for c in built.active if c.track.ref == "dz:0").features()["profile"]
     assert own == {"key": "dz:0", "s": 2.0, "positive": None, "negative": None, "artist_score": 2.0, "familiar": True}

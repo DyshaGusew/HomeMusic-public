@@ -601,7 +601,7 @@ async def test_google_account_whose_password_changed(env):
 
 async def test_admin_user_list_with_spending_and_songs(env):
     from app.db import session_scope
-    from app.models import AiUsage, DownloadBatch, DownloadItem, Track, User, utcnow
+    from app.models import AiUsage, DownloadBatch, DownloadItem, PlayEvent, Track, User, utcnow
 
     inv = await make_invite(env["admin"], "Анна")
     async with env["client"]() as c:
@@ -611,7 +611,10 @@ async def test_admin_user_list_with_spending_and_songs(env):
 
         admin = (await s.execute(select(User).where(User.nd_username == "admin"))).scalar_one()
         anna = (await s.execute(select(User).where(User.nd_username == "anna"))).scalar_one()
+        played = utcnow().replace(microsecond=0) - timedelta(hours=1)
         s.add_all([
+            PlayEvent(user_id=anna.id, event_id="music", ref="dz:1", kind="start", ts=played, client="pwa"),
+            PlayEvent(user_id=anna.id, event_id="sync", ref="dz:2", kind="start", ts=utcnow(), client="homemusic-hub"),
             AiUsage(user_id=anna.id, kind="chat", tokens_in=1000, tokens_out=100, cost_usd=0.0015),
             AiUsage(user_id=anna.id, kind="images", tokens_in=5000, tokens_out=300, cost_usd=0.002),
             AiUsage(user_id=anna.id, kind="chat", tokens_in=10, tokens_out=10, cost_usd=0.5,
@@ -631,6 +634,7 @@ async def test_admin_user_list_with_spending_and_songs(env):
     by = {u["username"]: u for u in out["users"]}
     assert set(by) == {"admin", "anna", "boris"}
     m = by["anna"]
+    assert m["player_seen_at"].startswith(played.isoformat())
     assert m["ai_requests"] == 3 and m["ai_cost_usd"] == pytest.approx(0.5035)
     assert m["ai_cost_30d_usd"] == pytest.approx(0.0035)
     assert (m["downloads_done"], m["downloads_failed"], m["downloads_active"], m["tracks_added"]) == (2, 1, 1, 1)

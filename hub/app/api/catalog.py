@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.schemas import AlbumOut, ArtistPageOut, NewReleasesOut
 from app.auth import current_user
-from app.catalog.models import ArtistPage, CatalogAlbum, split_ref
+from app.catalog.models import PREVIEW_DURATION_S, ArtistPage, CatalogAlbum, split_ref
 from app.db import get_session
 from app.library.owned import annotate_albums, annotate_tracks
 from app.mixes.taste import artist_key
@@ -63,9 +63,10 @@ async def artist(ref: str, user: User = Depends(current_user), s: AsyncSession =
     albums = await annotate_albums(s, page.albums, user.id)
     albums.sort(key=lambda a: (a.release_date is not None, a.release_date), reverse=True)
     recent = {a.ref for a in recent_releases(page.albums)[:5]}
+    top_tracks = [t for t in page.top_tracks if t.duration_s != PREVIEW_DURATION_S]
     return ArtistPageOut(
         artist=page.artist,
-        top_tracks=await annotate_tracks(s, page.top_tracks, user.id),
+        top_tracks=await annotate_tracks(s, top_tracks, user.id),
         albums=[a for a in albums if a.record_type == "album"],
         singles=[a for a in albums if a.record_type in ("single", "ep")],
         compilations=[a for a in albums if a.record_type == "compile"],
@@ -87,9 +88,10 @@ async def refresh_new_releases(user: User = Depends(current_user),
 async def _new_releases(user: User, s: AsyncSession, *, refresh: bool) -> NewReleasesOut:
     (artists, albums, counts, checked_at), tracks = await asyncio.gather(
         personal_releases(user.id, refresh=refresh), editorial_tracks(refresh=refresh))
+    new_tracks = [t for t in tracks if t.duration_s != PREVIEW_DURATION_S]
     return NewReleasesOut(favorite_artists=artists, favorite_track_counts=counts, checked_at=checked_at,
                           favorite_releases=await annotate_albums(s, albums, user.id),
-                          new_tracks=await annotate_tracks(s, tracks, user.id))
+                          new_tracks=await annotate_tracks(s, new_tracks, user.id))
 
 
 @router.get("/new-releases/artist", response_model=list[AlbumOut])

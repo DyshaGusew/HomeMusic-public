@@ -41,7 +41,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import charts
-from app.catalog.models import CatalogTrack, split_ref
+from app.catalog.models import PREVIEW_DURATION_S, CatalogTrack, split_ref
 from app.config import get_settings
 from app.db import session_scope
 from app.jobs.queue import enqueue, notify
@@ -54,6 +54,7 @@ from app.mixes.taste_math import V2Profile, saturation
 from app.mixes.taste_snapshot import TasteEvent
 from app.models import DownloadBatch, DownloadItem, PlayEvent, Track, User, WaveItem, WaveSession, utcnow
 from app.services import svc
+from app.traffic import internal_client, player_events
 
 log = logging.getLogger(__name__)
 
@@ -134,6 +135,7 @@ async def _daily_repeat_limit(s: AsyncSession, user_id: int) -> set[str]:
         .outerjoin(WaveItem, and_(WaveItem.session_id == func.substr(PlayEvent.context, len("wave:") + 1),
                                   PlayEvent.ref == WaveItem.ref, PlayEvent.user_id == WaveItem.user_id))
         .where(PlayEvent.user_id == user_id, PlayEvent.context.like("wave:%"), PlayEvent.kind == "start",
+               player_events(),
                PlayEvent.target_type == "track", PlayEvent.ts >= begin, PlayEvent.ts < stop, PlayEvent.ts <= now)
     ))
     counts: Counter[str] = Counter()
@@ -239,11 +241,19 @@ class Runtime:
     tasks: set[asyncio.Task] = field(default_factory=set)
     refilling: bool = False
     empty_refills: int = 0
+    last_event_id: int = 0
+    browser: bool = False
+    embedding: asyncio.Task | None = None
     # a session of another kind (the smart shuffle, app.mixes.smart) keeps its state in its own row, and a track
     # played to its end is not downloaded for it
     save: Callable[[str, Runtime], Awaitable[None]] | None = None
     download_finished: bool = True
     blocked: Callable[[build.Cand], bool] | None = None  # candidates the session never takes (its own songs...)
+
+
+    def pending_sources(self) -> set[asyncio.Task]:
+        """Audio analysis cannot add tracks to an empty queue."""
+        return {task for task in self.tasks if task is not self.embedding}
 
 
 _rt: dict[str, Runtime] = {}
@@ -270,7 +280,8 @@ async def _runtime(sid: str, user: User) -> Runtime:
             row = await s.get(WaveSession, sid)
             if row is None or row.user_id != user.id or row.updated_at < utcnow() - IDLE:
                 raise WaveError(404, "Волна закончилась: запустите новую")
-            rt = Runtime(user_id=user.id, mode=row.mode, state=State.load(row.state_json or {}))
+            rt = Runtime(user_id=user.id, mode=row.mode, state=State.load(row.state_json or {}),
+                         browser=row.client == "pwa")
             if "offered" not in (row.state_json or {}):
                 rows = (await s.execute(
                     select(WaveItem.ref, WaveItem.artist, WaveItem.title).where(WaveItem.session_id == sid)
@@ -716,10 +727,14 @@ def pick(st: State, p: Profile, mode: str, vectors: dict[str, list[float]], n: i
     `values` gets the `value` of every candidate ranked, by ref (the analytics of `wave_items`)."""
     pos = _weighted_center(st.positive_weights, vectors) if st.taste_model == "v2" else _center(st.pos, vectors)
     neg = None if st.taste_model == "v2" else _center(st.neg, vectors)
+    blocked = set(repeat_limit)
+    for x in st.played:
+        blocked.update(_playback_keys(x.ref, x.nd_song_id, None, (x.track or {}).get("isrc")))
+
     def eligible(c: build.Cand) -> bool:
         fp = fp_of(c)
-        return (fp not in st.heard and not _disliked(c, p)
-                and not (repeat_limit and _playback_keys(c.track.ref, c.nd_song_id, fp, c.track.isrc) & repeat_limit))
+        return (c.track.duration_s != PREVIEW_DURATION_S and fp not in st.heard and not _disliked(c, p)
+                and not (blocked and _playback_keys(c.track.ref, c.nd_song_id, fp, c.track.isrc) & blocked))
 
     if first is not None and not eligible(first):
         first = None
@@ -770,6 +785,18 @@ def _disliked(c: build.Cand, p: Profile) -> bool:
                       artist_ref=t.artist_ref)
 
 
+async def _embed_missing(todo: list[build.Cand]) -> None:
+    """Only later batches can use these vectors. Keep the network wait out of the queue request."""
+    try:
+        urls = await asyncio.gather(*(build._preview(c.track) for c in todo))
+        items = [{"key": c.key, "url": url} for c, url in zip(todo, urls, strict=True) if url]
+        if items:
+            async with embedder.EmbedderClient() as client:
+                await client.embed(items)
+    except Exception:
+        log.exception("wave: could not prepare missing vectors")
+
+
 async def _vectors(rt: Runtime) -> dict[str, list[float]]:
     """Vectors of the best candidates and of the session's likes and skips (asked once, missing ones again a minute
     later)."""
@@ -784,17 +811,16 @@ async def _vectors(rt: Runtime) -> dict[str, list[float]]:
                     "dim": p.geometry.dim} if p.geometry else None
         for c in candidates:
             c.score = build.score(c, weights(), p)
-        if p.geometry:
-            todo = sorted((c for c in candidates if c.sim is None and c.track.source == "dz"),
+        if p.geometry and (rt.embedding is None or rt.embedding.done()):
+            now = time.monotonic()
+            todo = sorted((c for c in candidates if c.sim is None and c.track.source == "dz"
+                           and now - rt.asked.get(c.key, -ASK_AGAIN_S) >= ASK_AGAIN_S),
                           key=lambda c: -c.score)[:EMBED_NEW]
-            urls = await asyncio.gather(*(build._preview(c.track) for c in todo))
-            items = [{"key": c.key, "url": url} for c, url in zip(todo, urls, strict=True) if url]
-            if items:
-                try:
-                    async with embedder.EmbedderClient() as client:
-                        await client.embed(items)
-                except embedder.EmbedderDown:
-                    pass
+            if todo:
+                rt.asked.update((c.key, now) for c in todo)
+                rt.embedding = asyncio.create_task(_embed_missing(todo))
+                rt.tasks.add(rt.embedding)
+                rt.embedding.add_done_callback(rt.tasks.discard)
         return rt.vectors
     if not embedder.configured() or not (st.pos or st.neg):
         return rt.vectors
@@ -858,6 +884,8 @@ def _as_played(c: build.Cand) -> Played:
 
 async def learn(sid: str, rt: Runtime, events: list[PlayEvent]) -> None:
     """What the session's events say: starts, early skips, likes, tracks played to the end."""
+    events = [e for e in events if not internal_client(e.client)
+              and e.kind not in ("progress", "interrupted", "error")]
     if rt.state.taste_model == "v2":
         await _learn_v2(sid, rt, events)
         return
@@ -1167,7 +1195,8 @@ async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, or
         if profile.empty or not seeds:
             raise WaveError(409, "Волне не от чего оттолкнуться: послушайте что-нибудь или выберите исполнителей")
     sid = uuid.uuid4().hex[:16]
-    rt = Runtime(user_id=user.id, mode=mode, state=State(taste_model=cfg.taste_model), profile=profile)
+    rt = Runtime(user_id=user.id, mode=mode, state=State(taste_model=cfg.taste_model), profile=profile,
+                 browser=client == "pwa")
     rt.state.seeds_used = [t.key for t in seeds]
     rt.state.seed_artist = artist_key(seed_artist["name"]) if seed_artist else None
     if chart is not None:
@@ -1187,7 +1216,7 @@ async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, or
         if seed_track is not None:
             first = build.Cand(track=seed_track, gens={"seed": 0})
             await build.link_library({seed_track.ref: first})
-            if _disliked(first, profile):
+            if seed_track.duration_s == PREVIEW_DURATION_S or _disliked(first, profile):
                 first = None
             else:
                 first.familiar = build.keep(first, profile, cfg) and first.familiar
@@ -1200,14 +1229,14 @@ async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, or
         tracks = await _hand_out(sid, rt, set(), first, early=client == "pwa")
         if not tracks:
             _refill(sid, rt, depleted=True)
-        pending = bool(rt.tasks)
+        pending = bool(rt.pending_sources())
     return Batch(sid, title_of(seed_json), mode, seed_json, tracks, pending)
 
 
 async def next_batch(user: User, sid: str, played: list[Any], queued: list[str], visited: Sequence[str] = ()) -> Batch:
     rt = await _runtime(sid, user)
-    if not rt.state.pool_size() and rt.tasks:  # nothing to pick from yet: the sources still answer (outside the lock)
-        await asyncio.wait(set(rt.tasks), timeout=get_settings().wave_wait_s)
+    if not rt.state.pool_size() and (sources_pending := rt.pending_sources()):
+        await asyncio.wait(sources_pending, timeout=get_settings().wave_wait_s)
     async with rt.lock:
         async with session_scope() as s:
             row = await s.scalar(update(WaveSession).where(WaveSession.id == sid, WaveSession.user_id == user.id)
@@ -1216,12 +1245,25 @@ async def next_batch(user: User, sid: str, played: list[Any], queued: list[str],
                 raise WaveError(404, "Волна закончилась: запустите новую")
             recorded, events = await record(s, sid, user.id, played)
             if rt.state.taste_model == "v2":
-                events = list((await s.execute(select(PlayEvent).where(PlayEvent.user_id == user.id,
-                    PlayEvent.context == f"wave:{sid}", PlayEvent.ts <= utcnow())
-                    .order_by(PlayEvent.ts, PlayEvent.id))).scalars())
+                # Include older rows assigned to this wave by record(). Never advance past a future event.
+                incoming = [e.id for e in events]
+                rows = list((await s.scalars(select(PlayEvent).where(
+                    PlayEvent.user_id == user.id, PlayEvent.context == f"wave:{sid}",
+                    or_(PlayEvent.id > rt.last_event_id, PlayEvent.id.in_(incoming)),
+                    PlayEvent.kind.not_in(("progress", "interrupted", "error")), player_events(),
+                ).order_by(PlayEvent.id))).all())
+                now = utcnow()
+                cursor = rt.last_event_id
+                for event in rows:
+                    if event.ts > now:
+                        break
+                    cursor = max(cursor, event.id)
+                events = sorted((e for e in rows if e.ts <= now), key=lambda e: (e.ts, e.id))
             seed_json = row.seed_json
         await _profile(rt, user)  # Must follow the event transaction, including external state changes.
         await learn(sid, rt, events)
+        if rt.state.taste_model == "v2":
+            rt.last_event_id = cursor
         st = rt.state
         st.heard.update(st.offered[ref] for ref in visited if ref in st.offered)
         offered_before = len(st.offered)
@@ -1230,7 +1272,7 @@ async def next_batch(user: User, sid: str, played: list[Any], queued: list[str],
             rt.empty_refills = 0
         if st.pool_size() < POOL_LOW or len(tracks) < BATCH:
             _refill(sid, rt, depleted=len(tracks) < BATCH)
-        pending = bool(rt.tasks)
+        pending = bool(rt.pending_sources())
     return Batch(sid, title_of(seed_json), rt.mode, seed_json, tracks, pending, recorded)
 
 
@@ -1252,8 +1294,8 @@ async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand |
     values: dict[str, float] = {}
     async with session_scope() as s:
         repeat_limit = await _daily_repeat_limit(s, rt.user_id)
-    candidates = pick(st, rt.profile, rt.mode, await _vectors(rt), n=2 * BATCH,
-                      queued=queued, first=first, values=values, repeat_limit=repeat_limit)
+    candidates = await asyncio.to_thread(pick, st, rt.profile, rt.mode, await _vectors(rt), n=2 * BATCH,
+                                         queued=queued, first=first, values=values, repeat_limit=repeat_limit)
     # Check substitutes alongside the preferred tracks. A slow source must not
     # keep a ready one out of the queue.
     checks = {asyncio.create_task(listen.prepare_wave_file(c.track.ref)): c.track.ref for c in candidates}
@@ -1297,9 +1339,10 @@ async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand |
             await save_items(s, sid, rt.user_id, tracks, values)
     except Exception:
         log.exception("wave %s: handed out tracks not recorded", sid)
-    # the light copies for a metered network (app.light): library songs plain, the others after their files load
-    listen.warm_light([f"nd:{c.nd_song_id}" if c.nd_song_id else c.track.ref for c in tracks
-                       if c.nd_song_id or c.track.source != "nd"])
+    # The browser prefetches AAC or the original according to its data saver setting.
+    if not rt.browser:
+        listen.warm_light([f"nd:{c.nd_song_id}" if c.nd_song_id else c.track.ref for c in tracks
+                           if c.nd_song_id or c.track.source != "nd"])
     return tracks
 
 

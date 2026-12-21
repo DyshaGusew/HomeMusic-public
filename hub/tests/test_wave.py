@@ -133,6 +133,23 @@ def test_sound_like_the_skipped_goes_down_like_the_liked_goes_up() -> None:
     assert got == ["dz:2", "dz:3", "dz:1"]  # dz:3 has no vector: its score only
 
 
+def test_wave_ignores_alternate_refs_of_a_played_file():
+    played, alias, other = cand(1), cand(2), cand(3)
+    played.nd_song_id = alias.nd_song_id = "same-file"
+    st = state(played, alias, other)
+    wave._start(st, played)
+    assert wave.pick(st, profile(), "discover", {}, queued={alias.track.ref}) == [other]
+
+
+def test_wave_skips_preview_seed_and_saved_candidates() -> None:
+    seed, saved, queued = cand(1), cand(2), cand(3)
+    seed.track.duration_s = saved.track.duration_s = queued.track.duration_s = 30
+    st = state(saved, cand(4))
+    st.out[queued.track.ref] = queued
+    got = wave.pick(st, profile(), "discover", {}, first=seed, queued={queued.track.ref})
+    assert [c.track.ref for c in got] == ["dz:4"]
+
+
 def test_disliked_since_it_came_in_is_not_picked() -> None:
     p = profile()
     p.disliked_ids.add("dz:1")
@@ -198,6 +215,16 @@ def event(kind: str, ref: str, position: float | None = None):
     from app.models import PlayEvent
 
     return PlayEvent(kind=kind, ref=ref, position_s=position)
+
+
+@pytest.mark.parametrize("client", ["bench", "QA-check", "web-qa42", "web-user-agent", "ios-debug", "test"])
+async def test_wave_ignores_test_traffic(client):
+    rt = wave.Runtime(user_id=1, mode="normal", state=state(), profile=profile())
+    rt.state.out["dz:1"] = cand(1)
+    start = event("start", "dz:1")
+    start.client = client
+    await wave.learn("s", rt, [start])
+    assert not rt.state.played and not rt.state.heard
 
 
 async def test_typed_subject_and_compensation_do_not_alias_a_track_in_v1_session():

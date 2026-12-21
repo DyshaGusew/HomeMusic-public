@@ -289,6 +289,11 @@ window.addEventListener('pagehide', () => {
 });
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden') persistListening(true);
+  if (IOS_BROWSER && audio && !audio.paused && state.phase === 'playing' && state.track) {
+    setNowPlaying(state.track);
+    setMediaPlaybackState('playing');
+    syncMediaPosition(audio);
+  }
 });
 window.addEventListener('pageshow', (event) => {
   if (!event.persisted) return;
@@ -343,7 +348,21 @@ function el(): HTMLAudioElement {
   a.volume = state.volume;
   const sync = () =>
     set({ position: pendingSeek || a.currentTime, duration: Number.isFinite(a.duration) && a.duration > 0 ? a.duration : state.duration });
+  // Some providers advertise a full song but return a 30-second clip.
+  const rejectClip = () => {
+    if (!STANDALONE || !state.track || a.readyState < 1 || Math.round(a.duration) !== 30) return false;
+    const advance = skipFailedSource && state.phase !== 'paused';
+    a.pause();
+    stopPrefetch();
+    stopIosPrefetch();
+    resolving?.abort();
+    reportEnd(false, true);
+    if (advance && hasNext(state)) start(state.queue, state.index + 1, true);
+    else set({ phase: advance && onWave() ? 'ended' : 'error', error: 'Доступно только превью' });
+    return true;
+  };
   a.addEventListener('loadedmetadata', () => {
+    if (rejectClip()) return;
     if (pendingSeek > 0) {
       a.currentTime = Number.isFinite(a.duration) ? Math.min(pendingSeek, Math.max(0, a.duration - 0.1)) : pendingSeek;
       pendingSeek = 0;
@@ -359,7 +378,7 @@ function el(): HTMLAudioElement {
   a.addEventListener('ratechange', () => syncMediaPosition(a));
   a.addEventListener('play', pauseNative);
   a.addEventListener('playing', () => {
-    if (a.paused || a.ended || !state.track) return;
+    if (a.paused || a.ended || !state.track || rejectClip()) return;
     sourceHasPlayed = true;
     setNowPlaying(state.track);
     set({ phase: 'playing', error: null });
@@ -463,7 +482,7 @@ function start(queue: readonly ListenTrack[], index: number, auto = false, posit
   if (previousUrl) URL.revokeObjectURL(previousUrl);
   if (autoplay) play(a);
   else a.load();
-  setNowPlaying(autoplay ? null : track);
+  setNowPlaying(track);
   syncMediaPosition();
   setMediaAction('play', resume);
   setMediaAction('pause', pause);

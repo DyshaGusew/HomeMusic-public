@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from app import charts
 from app.api.schemas import ChartOut, ChartPageOut, ChartsOut, ChartTrackOut
 from app.auth import current_user
+from app.catalog.models import PREVIEW_DURATION_S
 from app.db import session_scope
 from app.library.owned import annotate_tracks
 from app.models import User
@@ -46,4 +47,5 @@ async def chart(chart_id: str, user: User = Depends(current_user)):
         annotated = await annotate_tracks(s, built.tracks, user.id)
     return ChartPageOut(chart=_out(c, built),
                         tracks=[ChartTrackOut(**t.model_dump(), position=p)
-                                for t, p in zip(annotated, built.positions, strict=True)])
+                                for t, p in zip(annotated, built.positions, strict=True)
+                                if t.duration_s != PREVIEW_DURATION_S])

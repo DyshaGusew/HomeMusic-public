@@ -256,6 +256,12 @@ async function ask() {
     for (const ref of visited) s.unreported.delete(ref);
     if (s.unreported.size || s.pending.length) s.again = true;
     remember(s, w);
+    // A response for an earlier playhead must not replace the live queue.
+    const live = getListenState();
+    if (live.index !== st.index || live.track?.ref !== st.track?.ref) {
+      s.again = true;
+      return;
+    }
     const next = newTracks(s, w.tracks.map(listenTrack));
     // Keep the prefetched track first if the Hub still recommends it.
     const current = getListenState();

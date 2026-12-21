@@ -51,7 +51,7 @@ from sqlalchemy import select
 from app import light
 from app.catalog.cache import cache_delete, cache_get, cache_set, cache_set_many
 from app.catalog.deezer import CatalogNotFound
-from app.catalog.models import split_ref
+from app.catalog.models import PREVIEW_DURATION_S, split_ref
 from app.catalog.yandex import russian_original
 from app.config import get_settings
 from app.db import session_scope
@@ -62,6 +62,7 @@ from app.jobs.downloads import (
     query_from_track,
     search_provider,
 )
+from app.library.importer import library_abs
 from app.library.owned import find_existing
 from app.matching.normalize import is_russian_query
 from app.matching.select import rank_candidates
@@ -79,7 +80,6 @@ KEEP_PREVIEW_S = 86400  # "no source has it" is looked at again the next day
 MISS_TTL_S = 30 * 60  # the prefetch skips a track that was not found for this long
 # A source failed (network, site down): a preview picked meanwhile is not remembered and is kept in memory this long
 TRANSIENT_TTL_S = 60
-PREVIEW_S = 30
 # Fewer search results than a download's 15 (when its API fails, YouTube Music looks up each one) and no track pages
 SEARCH_LIMIT = 4
 PROBE_RANGE = "bytes=0-0"
@@ -202,13 +202,18 @@ _http: httpx.AsyncClient | None = None  # Deezer preview CDN
 _media: httpx.AsyncClient | None = None
 
 
+def _preview(c: Choice) -> bool:
+    return (c.kind == "preview" or c.duration_s == PREVIEW_DURATION_S
+            or (c.candidate is not None and c.candidate.duration_s == PREVIEW_DURATION_S))
+
+
 async def choose(ref: str, *, background: bool = False, stale: Choice | None = None, full_only: bool = False,
                  probe: bool | None = None) -> Choice:
     """The pick for `ref`: in memory, remembered or found now. Concurrent callers share one resolution, which
     also survives the caller going away (the next tap finds it ready). `background`: a prefetch, which yields to
     user requests (a user request joining it lifts it). `stale`: this pick did not open, find another."""
     hit = _choices.get(ref)
-    if hit and hit is not stale and hit.fresh() and _usable(hit) and not (full_only and hit.kind == "preview"):
+    if hit and hit is not stale and hit.fresh() and _usable(hit) and not (full_only and _preview(hit)):
         hit.at = time.monotonic()
         return hit
     job = _inflight.get(ref)
@@ -228,6 +233,8 @@ async def choose(ref: str, *, background: bool = False, stale: Choice | None = N
     elif not background:
         job.prio.foreground()
     choice = await asyncio.shield(job.task)
+    if full_only and _preview(choice) and choice.kind != "preview":
+        raise ListenError(503, "Полная версия недоступна")
     if full_only and choice.kind == "preview":
         # A foreground request may have joined an older browser/prefetch resolution.
         return await choose(ref, background=background, stale=choice, full_only=True, probe=probe)
@@ -376,6 +383,8 @@ async def prepare_wave_file(ref: str) -> bool:
     """Wait for playable bytes from a full source, or a complete file for download-only sources."""
     try:
         choice = await choose(ref, full_only=True, probe=False)
+        if choice.duration_s == PREVIEW_DURATION_S:
+            return False
         if choice.kind == "library":
             return choice.path is not None
         if choice.kind != "full":
@@ -695,7 +704,7 @@ async def _resolve(ref: str, *, probe: bool, remembered: bool, full_only: bool =
     if not ((src == "dz" and svc.deezer is not None) or (src == "hm" and "hitmoz" in svc.providers)):
         raise ListenError(400, "Этот трек нельзя послушать")
     choice = await _remembered(ref) if remembered else None
-    if choice is not None and full_only and choice.kind == "preview":
+    if choice is not None and full_only and _preview(choice):
         choice = None
     how = "remembered"
     if choice is not None and probe and choice.kind == "full" and not await _opens_bounded(choice):
@@ -705,7 +714,7 @@ async def _resolve(ref: str, *, probe: bool, remembered: bool, full_only: bool =
             await cache_delete(_key(ref))
         choice = await (_resolve_deezer(ref, id_, probe, full_only=full_only) if src == "dz" else _resolve_hitmoz(ref, id_, probe))
         how = "probed" if probe else "searched"
-        if full_only and choice.kind == "preview":
+        if full_only and _preview(choice):
             raise ListenError(503, "Полная версия пока недоступна. Повторите позже или выберите другой источник.")
         await _save(choice)
     _prune()
@@ -744,7 +753,7 @@ async def _resolve_song(ref: str, song_id: str) -> Choice:
     async with session_scope() as s:
         t = (await s.execute(select(Track).where(Track.nd_song_id == song_id).limit(1))).scalar_one_or_none()
         found = (t.path, t.artist, t.title, t.duration_s) if t else None
-    path = get_settings().library_dir / found[0] if found else None
+    path = library_abs(found[0]) if found else None
     if not found or not path or not path.is_file():
         raise ListenError(404, "Песни нет в библиотеке")
     choice = Choice(ref, "library", found[1], found[2], found[3], path=path, nd_song_id=song_id)
@@ -759,9 +768,8 @@ async def _owned_catalog_song(ref: str, deezer_id: str) -> Choice | None:
             select(Track.path, Track.artist, Track.title, Track.duration_s, Track.nd_song_id)
             .where(Track.deezer_track_id == deezer_id).order_by(Track.id.desc())
         )).all()
-    root = get_settings().library_dir
     for rel, artist, title, duration_s, song_id in rows:
-        path = root / rel
+        path = library_abs(rel)
         if path.is_file():
             return Choice(ref, "library", artist, title, duration_s, path=path, nd_song_id=song_id)
     return None
@@ -809,7 +817,7 @@ async def _resolve_deezer(ref: str, id_: str, probe: bool, *, full_only: bool = 
     path, nd_song_id = await _library_file(query)
     if path:
         return Choice(ref, "library", q.artist, q.title, q.duration_s, path=path, nd_song_id=nd_song_id, query=query)
-    choice = Choice(ref, "preview", q.artist, q.title, PREVIEW_S, query=query, transient=bool(trouble))
+    choice = Choice(ref, "preview", q.artist, q.title, PREVIEW_DURATION_S, query=query, transient=bool(trouble))
     if t.preview_url and (full_only or not probe or await _opens_bounded(choice)):
         return choice
     if trouble:
@@ -909,7 +917,7 @@ async def _library_file(query: dict) -> tuple[Path | None, str | None]:
         t = await find_existing(s, artist=query["artist"], title=query["title"], duration_s=query.get("duration_s"),
                                 isrc=query.get("isrc"), deezer_track_id=query.get("deezer_track_id"))
         rel, nd_song_id = (t.path, t.nd_song_id) if t else (None, None)
-    path = get_settings().library_dir / rel if rel else None
+    path = library_abs(rel) if rel else None
     return (path, nd_song_id) if path and path.is_file() else (None, None)
 
 

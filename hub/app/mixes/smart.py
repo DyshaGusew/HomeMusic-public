@@ -31,7 +31,7 @@ from typing import Any
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
-from app.catalog.models import CatalogTrack, split_ref
+from app.catalog.models import PREVIEW_DURATION_S, CatalogTrack, split_ref
 from app.config import get_settings
 from app.db import session_scope
 from app.matching.normalize import fingerprint
@@ -157,7 +157,7 @@ async def _runtime(sid: str, user: User) -> SmartRuntime:
             d = row.state_json or {}
             rt = _wire(SmartRuntime(
                 user_id=user.id, mode="normal", state=wave.State.load(d.get("wave") or {}), sid=sid,
-                context=row.context, own=list(d.get("own") or []), own_artist=dict(d.get("own_artist") or {}),
+                browser=row.client == "pwa", context=row.context, own=list(d.get("own") or []), own_artist=dict(d.get("own_artist") or {}),
                 filled=dict(d.get("filled") or {}), rec_artists=list(d.get("rec_artists") or []),
                 hidden=set(d.get("hidden") or []), offered=set(d.get("offered") or []),
                 own_refs=set(d.get("own_refs") or []), own_nd=set(d.get("own_nd") or []),
@@ -344,7 +344,8 @@ async def _fill(rt: SmartRuntime, slots: list[int]) -> list[tuple[int, build.Can
     pos = wave._weighted_center(st.positive_weights, vectors) if st.taste_model == "v2" else wave._center(st.pos, vectors)
     neg = None if st.taste_model == "v2" else wave._center(st.neg, vectors)
     neutral = _neutral(rt)
-    pool = [c for c in st.pool.values() if not wave._disliked(c, p) and not _blocked(rt)(c)]
+    pool = [c for c in st.pool.values()
+            if c.track.duration_s != PREVIEW_DURATION_S and not wave._disliked(c, p) and not _blocked(rt)(c)]
     vals = {c.track.ref: rec_value(rt, c, vectors, pos, neg, neutral) for c in pool}
     ranked = sorted(pool, key=lambda c: -vals[c.track.ref])
     n = len(rt.own)
@@ -420,8 +421,10 @@ async def _hand_out(rt: SmartRuntime, slots: list[int]) -> list[tuple[int, build
     stream = [c.track.ref for _, c, _ in picked if not c.nd_song_id and c.track.source != "nd"]
     if stream:
         listen.prefetch(rt.user_id, stream)
-    listen.warm_light([f"nd:{c.nd_song_id}" if c.nd_song_id else c.track.ref for _, c, _ in picked
-                       if c.nd_song_id or c.track.source != "nd"])
+    # The browser prefetches AAC or the original according to its data saver setting.
+    if not rt.browser:
+        listen.warm_light([f"nd:{c.nd_song_id}" if c.nd_song_id else c.track.ref for _, c, _ in picked
+                           if c.nd_song_id or c.track.source != "nd"])
     return [(k, c) for k, c, _ in picked]
 
 
@@ -487,6 +490,7 @@ async def start(user: User, context: str, songs: list[str], current: str | None,
     sid = uuid.uuid4().hex[:16]
     state = wave.State(taste_model=cfg.taste_model)
     rt = _wire(SmartRuntime(user_id=user.id, mode="normal", state=state, profile=profile, sid=sid, context=context,
+                            browser=client == "pwa",
                             own=own, own_artist={x.id: x.artist for x in songs_o}, hidden=hidden, offered=offered))
     rt.own_refs = {x.ref for x in infos.values() if x.ref}
     rt.own_nd = {x.nd_song_id for x in infos.values() if x.nd_song_id}
@@ -506,7 +510,7 @@ async def start(user: User, context: str, songs: list[str], current: str | None,
                            lambda: len(rt.state.pool) >= 4 * wave.BATCH)
         slots = smart_order.slots_ahead(len(own), 0, AHEAD)
         handed = await _hand_out(rt, slots)
-        pending = bool(rt.tasks)
+        pending = bool(rt.pending_sources())
     return Plan(sid, context, title, own, [(k, _after(rt, k), c) for k, c in handed], pending, smart_order.own_per_rec(len(own)))
 
 
@@ -548,8 +552,8 @@ async def record(rt: SmartRuntime, raw: list[Any]):
 
 async def next_batch(user: User, sid: str, played: list[Any], at: str | None) -> Plan:
     rt = await _runtime(sid, user)
-    if not rt.state.pool and rt.tasks:  # nothing to pick from yet: the sources still answer (outside the lock)
-        await asyncio.wait(set(rt.tasks), timeout=get_settings().wave_wait_s)
+    if not rt.state.pool and (sources_pending := rt.pending_sources()):
+        await asyncio.wait(sources_pending, timeout=get_settings().wave_wait_s)
     async with rt.lock:
         recorded, events = await record(rt, played)
         await wave._profile(rt, user)  # after the events were stored: it sees them
@@ -559,7 +563,7 @@ async def next_batch(user: User, sid: str, played: list[Any], at: str | None) ->
         index = rt.own.index(at) if at in rt.own else 0
         slots = [k for k in smart_order.slots_ahead(len(rt.own), index, AHEAD) if str(k) not in rt.filled]
         handed = await _hand_out(rt, slots)
-        pending = bool(rt.tasks) or len(handed) < len(slots)
+        pending = bool(rt.pending_sources()) or len(handed) < len(slots)
         async with session_scope() as s:
             title = (await s.get(SmartSession, sid)).title  # type: ignore[union-attr]
     return Plan(sid, rt.context, title, [], [(k, _after(rt, k), c) for k, c in handed], pending,

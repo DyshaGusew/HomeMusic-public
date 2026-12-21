@@ -148,8 +148,8 @@ async def test_slow_listen_releases_auth_connection_before_resolving_and_allows_
 
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def choose(ref, *, background=False):
-        assert not background
+    async def choose(ref, *, background=False, full=False):
+        assert not background and not full
         entered.set()
         await release.wait()
         return Choice(ref=ref, kind="preview", artist="QA", title="Song", duration_s=214)
@@ -559,6 +559,9 @@ async def test_deezer_preview_when_no_source_has_it(env):
 async def test_full_song_request_never_plays_a_preview(env):
     c = env["client"]
     assert (await c.get("/api/listen", params={"ref": "dz:100"})).json()["kind"] == "preview"
+    for ahead in (0, 1):
+        info = await c.get("/api/listen", params={"ref": "dz:100", "full": 1, "ahead": ahead})
+        assert info.status_code == 503
     response = await c.get("/api/listen/stream", params={"ref": "dz:100", "full": "1"})
     assert response.status_code == 503, response.text
     assert "Полная версия" in response.json()["detail"]

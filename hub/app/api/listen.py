@@ -30,20 +30,20 @@ async def lyrics_for_track(title: str = Query(min_length=1, max_length=512),
         raise HTTPException(503, str(e)) from e
 
 
-async def _choose(ref: str, *, background: bool = False) -> listen.Choice:
+async def _choose(ref: str, *, background: bool = False, full: bool = False) -> listen.Choice:
     try:
-        return await listen.choose(ref, background=background, probe=False)
+        return await listen.choose(ref, background=background, probe=False, full_only=full)
     except listen.ListenError as e:
         raise HTTPException(e.status, str(e)) from e
 
 
 @router.get("", response_model=ListenOut)
-async def resolve(ref: str, ahead: bool = False, wait: bool = False, q: str | None = None,
+async def resolve(ref: str, ahead: bool = False, wait: bool = False, full: bool = False, q: str | None = None,
                   user: User = Depends(current_user)):
     """Picks the file (may take a while: providers are searched), then the client plays `stream_url`. `ahead`: the
     client plays it next — the Hub also downloads the file to its disk. `wait` holds the response until that copy
     settles, allowing the client to load the queue in order."""
-    c = await _choose(ref, background=ahead)
+    c = await _choose(ref, background=ahead, full=full)
     if ahead:
         task = listen.load_light_ahead(c, q) if q in (listen.MOBILE, listen.MOBILE_AAC) else listen.load_ahead(c)
         if wait and task is not None:
@@ -59,7 +59,7 @@ async def resolve(ref: str, ahead: bool = False, wait: bool = False, q: str | No
         bitrate_kbps=cand.bitrate_kbps if cand else None,
         page_url=cand.page_url if cand else None,
         nd_song_id=c.nd_song_id,
-        stream_url=f"/api/listen/stream?ref={quote(c.ref, safe='')}",
+        stream_url=f"/api/listen/stream?ref={quote(c.ref, safe='')}" + ("&full=1" if full else ""),
     )
 
 

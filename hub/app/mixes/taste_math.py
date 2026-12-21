@@ -13,6 +13,7 @@ from app.favorites import AliasIndex, State, fold
 from app.mixes.embedder import GeometryProfile
 from app.mixes.taste import Profile, TasteTrack, artist_key, skip_weight
 from app.mixes.taste_snapshot import Subject, TasteEvent, TasteSnapshot, calendar_cutoff, utc
+from app.traffic import internal_client
 
 MIN_WEIGHT = .01
 EXPERIMENTS = ("P1", "P2", "P3", "P4", "P5")
@@ -39,12 +40,12 @@ def visible_events(snapshot: TasteSnapshot, now: datetime, mode: str) -> tuple[T
     result = {}
     for event in snapshot.events:
         e = replace(event, ts=utc(event.ts), received_at=utc(event.received_at or event.ts))
-        if e.user_id != snapshot.user_id or e.ts > now or e.client.lower().endswith("-debug"):
+        if e.user_id != snapshot.user_id or e.ts > now or internal_client(e.client):
             continue
         if mode == "available-at" and e.received_at > now:
             continue
         # Explicit provenance only: never guess test traffic from an app version/date.
-        if (e.target_data or {}).get("provenance") == "import" or e.client in ("import", "qa"):
+        if (e.target_data or {}).get("provenance") == "import":
             continue
         result.setdefault(e.event_id, e)
     return tuple(sorted(result.values(), key=lambda e: (e.ts, e.received_at, e.id, e.event_id)))

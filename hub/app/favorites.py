@@ -5,6 +5,7 @@ No scoring window is applied when folding state; consumers decide how old a cont
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import uuid
@@ -230,9 +231,11 @@ def fold(events: Iterable[PlayEvent], subjects: Iterable[FavoriteSubject] = (),
             st = out[k]
             st.ref, st.nd_id = subject.ref or st.ref, subject.nd_id or st.nd_id
             st.data = {**(subject.data or {}), **(st.data or {})}
-    for key, st in out.items():
-        st.aliases = sorted(alias for typ, alias in index.parent if typ == st.target_type and
-                            index.root((typ, alias)) == key)
+    for key in index.parent:
+        if (state := out.get(index.root(key))) is not None:
+            state.aliases.append(key[1])
+    for state in out.values():
+        state.aliases.sort()
     return out
 
 
@@ -252,7 +255,7 @@ async def snapshot(s: AsyncSession, user_id: int, now: datetime | None = None):
             if ref and nd:
                 subjects.append(FavoriteSubject(target_type="track", ref=ref, nd_id=nd,
                     aliases=[f"ref:{ref}", f"nd:{nd}"], canonical_key=f"ref:{ref}", data={}))
-    return fold(events, subjects, now)
+    return await asyncio.to_thread(fold, events, subjects, now)
 
 
 async def remember(s: AsyncSession, target: FavoriteTarget, *, extra_aliases: Iterable[str] = ()) -> FavoriteSubject:

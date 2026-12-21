@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from typing import Annotated, Any, Literal
+from urllib.parse import quote
 
 from pydantic import BaseModel, Field, StringConstraints, model_validator
 
@@ -113,7 +114,7 @@ class AdminUserOut(BaseModel):
     in_hub: bool = True
     created_at: datetime | None = None
     last_seen_at: datetime | None = None  # last request to the Hub
-    player_seen_at: datetime | None = None  # Navidrome's lastAccessAt (the player, any client)
+    player_seen_at: datetime | None = None  # Last playback event, or Navidrome access for ND-only users
     google_email: str | None = None
     email: str | None = None  # registered by email
     invite_note: str | None = None
@@ -303,6 +304,15 @@ class TrackOut(CatalogTrack):
     nd_song_id: str | None = None
     downloading: bool = False  # a download of it is under way (not counting ones queued only for ♥)
     star_pending: bool = False  # the user ♥ it and a download that stars it is under way: show it liked
+
+    @model_validator(mode="after")
+    def library_cover(self):
+        song_id = self.nd_song_id or (self.id if self.source == "nd" else None)
+        if song_id and not (self.cover_url or self.cover_small_url):
+            url = f"/api/nd/song-cover/{quote(song_id, safe='')}"
+            self.cover_url = url + "?size=1000"
+            self.cover_small_url = url + "?size=300"
+        return self
 
 
 class AlbumOut(CatalogAlbum):

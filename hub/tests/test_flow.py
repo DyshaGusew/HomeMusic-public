@@ -841,6 +841,23 @@ async def test_failed_like_unliked_before_retry_never_returns(env):
     assert item["status"] == "done" and not item["liked"] and stars == []
 
 
+async def test_search_skips_previews_on_both_pages(env, monkeypatch):
+    from app.services import svc
+
+    items = svc.deezer.search_list()
+    items[0].duration_s = items[25].duration_s = 30
+    items[1].duration_s = 31
+    items[2].duration_s = None
+    monkeypatch.setattr(svc.deezer, "search_list", lambda: items)
+    c = env["client"]
+    first = (await c.get("/api/search", params={"q": "Кино"})).json()
+    assert first["tracks_next"] == 25
+    assert {t["duration_s"] for t in first["tracks"]} == {4, 31, None}
+    page = (await c.get("/api/search/tracks", params={"q": "Кино", "offset": 25})).json()
+    assert len(page["tracks"]) == 5
+    assert all(t["duration_s"] != 30 for t in page["tracks"])
+
+
 async def test_search_tracks_come_in_pages(env):
     c = env["client"]
     r = await c.get("/api/search", params={"q": "Кино"})

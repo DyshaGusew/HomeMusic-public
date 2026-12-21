@@ -26,7 +26,8 @@ from app.api.schemas import (
 from app.auth import admin_user, user_navidrome
 from app.db import get_session
 from app.library.navidrome import NavidromeAdmin
-from app.models import AiUsage, DownloadItem, Invite, Track, Upload, User, utcnow
+from app.models import AiUsage, DownloadItem, Invite, PlayEvent, Track, Upload, User, utcnow
+from app.traffic import player_events
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/admin", tags=["admin"])
@@ -87,6 +88,11 @@ async def _stats(s: AsyncSession, user_ids: list[int]) -> dict[int, dict[str, An
     for uid, total, last30, n, last in rows:
         out[uid].update(ai_cost_usd=round(total or 0, 6), ai_cost_30d_usd=round(last30 or 0, 6),
                         ai_requests=n, ai_last_at=last)
+    rows = await s.execute(select(PlayEvent.user_id, func.max(PlayEvent.ts)).where(
+        PlayEvent.user_id.in_(user_ids), PlayEvent.kind.in_(("start", "finish", "skip", "progress")),
+        PlayEvent.ts <= utcnow(), player_events()).group_by(PlayEvent.user_id))
+    for uid, last_play in rows:
+        out[uid]["player_seen_at"] = last_play
     rows = await s.execute(select(DownloadItem.user_id, DownloadItem.status, func.count(DownloadItem.id))
                            .where(DownloadItem.user_id.in_(user_ids))
                            .group_by(DownloadItem.user_id, DownloadItem.status))
@@ -113,7 +119,7 @@ def _user_out(user: User, stats: dict[str, Any], nd: dict | None, counts: tuple[
     return dict(
         id=user.id, username=user.nd_username, name=(nd or {}).get("name") or "", is_admin=user.is_admin,
         in_hub=True, created_at=user.created_at, last_seen_at=user.last_seen_at,
-        player_seen_at=_nd_time((nd or {}).get("lastAccessAt")), google_email=user.google_email, email=user.email,
+        google_email=user.google_email, email=user.email,
         starred_songs=counts[0], playlists=counts[1], **stats,
     )
 

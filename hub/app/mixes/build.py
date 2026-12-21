@@ -30,7 +30,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 
-from app.catalog.models import CatalogTrack, split_ref
+from app.catalog.models import PREVIEW_DURATION_S, CatalogTrack, split_ref
 from app.config import get_settings
 from app.db import session_scope
 from app.matching.normalize import fingerprint, normalize_artist, split_version, version_kind
@@ -373,6 +373,9 @@ def merge(results: list[GenResult]) -> dict[str, Cand]:
     by_fp: dict[str, str] = {}
     for r in results:
         for pos, t in enumerate(r.tracks):
+            # A preview must not displace a full recording with the same artist and title.
+            if t.duration_s == PREVIEW_DURATION_S:
+                continue
             fp = fingerprint(t.artist, t.title)
             key = by_fp.get(fp) or t.ref
             c = out.get(key)
@@ -410,7 +413,8 @@ def keep_reason(c: Cand, p: Profile, cfg) -> str | None:
         return "disliked"
     if version_kind(split_version(t.title)[1]) in BANNED_VERSIONS:
         return "version"
-    if t.duration_s and not cfg.min_duration_s <= t.duration_s <= cfg.max_duration_s:
+    if t.duration_s == PREVIEW_DURATION_S or (
+            t.duration_s and not cfg.min_duration_s <= t.duration_s <= cfg.max_duration_s):
         return "duration"
     known = p.find(ref=ref, nd_song_id=c.nd_song_id, fp=fingerprint(t.artist, t.title))
     c.liked = bool(known and known.liked)

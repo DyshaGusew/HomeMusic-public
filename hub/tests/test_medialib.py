@@ -66,6 +66,8 @@ async def env(hub_env):
             body = {"starred2": {"song": SONGS, "album": ALBUMS[:1], "artist": ARTISTS[1:]}}
         elif name == "getPlaylist":
             body = {"playlist": {"id": "pl1", "name": "Дорога", "songCount": 2, "duration": 465, "entry": SONGS}}
+        elif name == "getSong":
+            body = {"song": next((song for song in SONGS if song["id"] == p["id"]), {})}
         elif name == "getCoverArt":
             if p["id"] in state.get("cover_responses", {}):
                 return state["cover_responses"][p["id"]]()
@@ -271,6 +273,17 @@ async def test_navidrome_unreachable_is_502(env):
     assert (await c.get("/api/nd/home")).status_code == 502
     assert (await c.get("/api/nd/cover/al-alK")).status_code == 502
     assert (await c.get("/api/playlists/pl1")).status_code == 502
+
+
+async def test_missing_library_artwork_resolves_the_navidrome_song_cover(env):
+    from app.api.schemas import TrackOut
+
+    for ref in ("nd:ndK", "file:test:1"):
+        source, ident = ref.split(":", 1)
+        track = TrackOut(source=source, ref=ref, id=ident, nd_song_id="ndK", artist="Кино", title="Группа крови")
+        r = await env["client"].get(track.cover_small_url, follow_redirects=True)
+        assert r.status_code == 200 and r.content == b"\xff\xd8jpeg"
+        assert r.url.params["size"] == "300" and r.url.path.endswith("/al-alK")
 
 
 async def test_cover_is_proxied_as_the_user(env):

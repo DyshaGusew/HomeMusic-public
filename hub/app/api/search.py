@@ -24,7 +24,7 @@ from app.api.schemas import (
 )
 from app.auth import current_user
 from app.catalog.hitmoz_catalog import track_from_candidate
-from app.catalog.models import CatalogTrack, SearchResults
+from app.catalog.models import PREVIEW_DURATION_S, CatalogTrack, SearchResults
 from app.config import get_settings
 from app.db import get_session
 from app.events import bus
@@ -90,9 +90,10 @@ async def clear_search_history(user: User = Depends(current_user),
 async def search_library(s: AsyncSession, q: str, limit: int = 20) -> list[Track]:
     if not q:
         return []
+    eligible = or_(Track.duration_s.is_(None), Track.duration_s != PREVIEW_DURATION_S)
     rows = (
         await s.execute(
-            select(Track)
+            select(Track).where(eligible)
             .where(or_(*(field.icontains(q, autoescape=True) for field in (Track.title, Track.artist, Track.album))))
             .limit(limit)
         )
@@ -102,7 +103,8 @@ async def search_library(s: AsyncSession, q: str, limit: int = 20) -> list[Track
         return sorted(rows, key=lambda t: -name_score(query, t.title, t.artist, t.album or ""))
     if not query:
         return []
-    metadata = (await s.execute(select(Track.id, Track.title, Track.artist, Track.album))).all()
+    fields = select(Track.id, Track.title, Track.artist, Track.album).where(eligible)
+    metadata = (await s.execute(fields)).all()
 
     def rank() -> list[int]:
         scores = [(score, track_id) for track_id, title, artist, album in metadata
@@ -197,6 +199,7 @@ async def search(q: str = Query(min_length=1, max_length=512), user: User = Depe
         library = await search_library(s, q)
     out.library = [track_out(t) for t in library]
     res = res or SearchResults()
+    res.tracks = [t for t in res.tracks if t.duration_s != PREVIEW_DURATION_S]
     await _rank_catalog(q, primary, res)
     out.artists = res.artists
     out.albums = await annotate_albums(s, res.albums, user.id)
@@ -227,7 +230,7 @@ async def search_lyrics(q: str = Query(min_length=3, max_length=240), user: User
 def _unique(tracks: list[CatalogTrack]) -> list[CatalogTrack]:
     """Deezer may list a track twice; the PWA keys rows by ref."""
     seen: set[str] = set()
-    return [t for t in tracks if not (t.ref in seen or seen.add(t.ref))]
+    return [t for t in tracks if t.duration_s != PREVIEW_DURATION_S and not (t.ref in seen or seen.add(t.ref))]
 
 
 @router.get("/tracks", response_model=SearchTracksOut)
@@ -275,6 +278,7 @@ async def search_providers(q: str = Query(min_length=1), provider: str | None = 
         except Exception as e:
             out.errors.append(f"{name}: {e}")
             return []
+        raw = [c for c in raw if c.duration_s != PREVIEW_DURATION_S]
         if title:
             ranked = rank_candidates(tq, raw, get_settings().cfg.matching)
             return ranked or raw

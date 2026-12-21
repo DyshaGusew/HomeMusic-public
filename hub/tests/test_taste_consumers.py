@@ -171,6 +171,7 @@ async def test_stale_space_discards_partial_similarity_and_all_old_vectors(monke
     vectors = respx_mock.post("http://embedder.test/v2/vectors").mock(side_effect=[response,
         response if fail_twice else httpx.Response(200, json={**SPACE, "space_id": "new", "vectors": {c.key: [0, 1]},
                                                             "missing": [], "diagnostics": DIAGNOSTICS})])
+    await taste_select.prepare(p)  # reuse this profile until the space changes
     result = await taste_select.geometry_scores(p, [c])
     assert profiles.call_count == vectors.call_count == 2
     assert result == ({} if fail_twice else {c.key: [0, 1]})

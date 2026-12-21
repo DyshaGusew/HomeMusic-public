@@ -11,7 +11,7 @@ from urllib.parse import quote
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Path, Query
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, RedirectResponse, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -263,6 +263,15 @@ async def liked_cover(key: str = Path(pattern=r"^[a-f0-9]{64}$"), size: int = Pa
             return FileResponse(path, media_type="image/jpeg",
                                 headers={"Cache-Control": "private, max-age=604800", "Vary": "Cookie"})
     raise HTTPException(404, "Нет обложки")
+
+
+@router.get("/song-cover/{song_id}")
+async def song_cover(song_id: str, size: int = Query(SMALL_COVER, ge=32, le=1500), user: User = Depends(current_user)):
+    song = await nd_call(user, lambda nd: nd.get_song(song_id))
+    url = cover_url(song.get("coverArt"), size)
+    if not url:
+        raise HTTPException(404, "Нет обложки")
+    return RedirectResponse(url, headers={"Cache-Control": "private, max-age=3600"})
 
 
 @router.get("/cover/{cover_id}")

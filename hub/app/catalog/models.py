@@ -11,6 +11,8 @@ from typing import Literal
 
 from pydantic import BaseModel
 
+PREVIEW_DURATION_S = 30
+
 # "nd": a song only the library has (Navidrome id), no catalog record: mixes (`app.mixes`) list such songs too
 # "file": an exact provider file used as the first track of a wave, including songs absent from catalogs.
 Source = Literal["dz", "hm", "mb", "nd", "file"]

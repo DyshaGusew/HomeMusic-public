@@ -8,6 +8,7 @@ import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 
 from app.api.schemas import TrackOut
+from app.catalog.models import PREVIEW_DURATION_S
 from app.db import session_scope
 from app.library.owned import annotate_tracks
 from app.matching.normalize import fingerprint, has_cyrillic
@@ -78,7 +79,7 @@ async def search(phrase: str, user_id: int) -> AsyncIterator[tuple[str, dict]]:
         seen.add(key)
         async with limit:
             track = await _catalog(source, hit, user_id)
-        if track and track.ref in refs:
+        if track and (track.duration_s == PREVIEW_DURATION_S or track.ref in refs):
             return
         if track:
             refs.add(track.ref)

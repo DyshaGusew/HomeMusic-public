@@ -361,7 +361,7 @@ export const api = {
   lyrics: (track: { ref?: string | null; nd_song_id?: string | null; artist: string; title: string; album?: string; duration?: number }, signal?: AbortSignal) =>
     cachedGet<LyricsOut | null>(withQuery('/api/listen/lyrics', track), signal),
   listen: (ref: string, signal?: AbortSignal, ahead = false, q?: 'mobile-aac') =>
-    request<ListenOut>('GET', withQuery('/api/listen', ahead ? { ref, ahead: 1, wait: 1, q } : { ref }), { signal }),
+    request<ListenOut>('GET', withQuery('/api/listen', ahead ? { ref, ahead: 1, wait: 1, q, full: 1 } : { ref, full: 1 }), { signal }),
   // the catalog tracks on screen, top first: the Hub picks their files in the background (replaces the last list)
   listenPrefetch: (refs: string[]) => request<{ queued: number }>('POST', '/api/listen/prefetch', { json: { refs } }),
 
@@ -507,6 +507,6 @@ export const libraryCoverUrl = (albumId: number, size = 300, bust?: string | num
   withQuery(`/api/library/albums/${albumId}/cover`, { size, v: bust });
 
 /** Audio of a catalog track for `<audio src>`; the Hub picks the file on the first request if needed. */
-export const listenStreamUrl = (ref: string, q?: 'mobile-aac') => withQuery('/api/listen/stream', { ref, q });
+export const listenStreamUrl = (ref: string, q?: 'mobile-aac') => withQuery('/api/listen/stream', { ref, q, full: 1 });
 
 export const uploadCoverUrl = (uploadId: number) => `/api/uploads/${uploadId}/cover`;

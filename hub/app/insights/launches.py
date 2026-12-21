@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.listening_summary import listened_threshold_ms
 from app.mixes.taste_math import _heard
 from app.models import Mix, MixItem, PlayEvent, WaveItem, WaveSession
+from app.traffic import internal_client
 
 PLAY_KINDS = ("start", "progress", "interrupted", "error", "skip", "finish")
 MARK_KINDS = ("like", "unlike", "dislike", "undislike")
@@ -32,8 +33,7 @@ NOT_USER = ("favorite:bootstrap", "favorite:reconcile")
 
 def test_traffic(client: str | None) -> bool:
     """Excluded everywhere, as in `taste_math.visible_events`."""
-    c = (client or "").lower()
-    return c in ("qa", "import") or c.endswith("-debug")
+    return internal_client(client)
 
 
 def source_of(context: str | None) -> str:

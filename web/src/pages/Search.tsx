@@ -258,7 +258,7 @@ function useMoreTracks(q: string, first: SearchOut | undefined, autoLoad: boolea
     const same = (s: MoreTracks) => s.q === forQ && s.first === forFirst;
     setSt((s) => (same(s) ? { ...s, loading: true, failed: false } : s));
     api.searchTracks(forQ, next, c.signal).then(
-      (p) => setSt((s) => (same(s) && !c.signal.aborted ? { ...s, pages: [...s.pages, p.tracks], next: p.next_offset ?? null, loading: false } : s)),
+      (p) => setSt((s) => (same(s) && !c.signal.aborted ? { ...s, pages: [...s.pages, p.tracks], next: p.next_offset != null && p.next_offset > next ? p.next_offset : null, loading: false } : s)),
       (e) => {
         if (c.signal.aborted || isAbort(e)) return;
         setSt((s) => (same(s) ? { ...s, loading: false, failed: true } : s));
@@ -271,6 +271,11 @@ function useMoreTracks(q: string, first: SearchOut | undefined, autoLoad: boolea
   const sentinel = useRef<HTMLDivElement>(null);
   const loadRef = useRef(loadMore);
   loadRef.current = loadMore;
+  // A filtered page can be empty, so there may be no row to observe yet.
+  const emptyPage = !tracks.length && cur.next !== null;
+  useEffect(() => {
+    if (emptyPage && !cur.loading && !cur.failed) loadRef.current();
+  }, [emptyPage, cur.loading, cur.failed, cur.next, q]);
   useEffect(() => {
     const el = sentinel.current;
     if (trigger < 0 || !el || typeof IntersectionObserver === 'undefined') return;
@@ -287,7 +292,7 @@ function useMoreTracks(q: string, first: SearchOut | undefined, autoLoad: boolea
     if (!canPlayAll()) extendQueue(tracks.map(listenTrack));
   }, [tracks]);
 
-  return { tracks, trigger, sentinel, loading: cur.loading, failed: cur.failed, loadMore };
+  return { tracks, emptyPage, trigger, sentinel, loading: cur.loading, failed: cur.failed, loadMore };
 }
 
 function CatalogResults({ q, editing }: { q: string; editing: boolean }) {
@@ -309,7 +314,7 @@ function CatalogResults({ q, editing }: { q: string; editing: boolean }) {
   if (res.loading && !data) return <SkeletonRows n={8} />;
   if (res.error) return <ErrorState text={res.error} onRetry={() => res.reload()} />;
   if (!data) return null;
-  const empty = !data.library.length && !data.artists.length && !data.albums.length && !data.tracks.length;
+  const empty = !data.library.length && !data.artists.length && !data.albums.length && !more.tracks.length && !more.emptyPage;
   return (
     <div className="pb-4">
       {data.errors.length > 0 && (
@@ -354,7 +359,7 @@ function CatalogResults({ q, editing }: { q: string; editing: boolean }) {
         </section>
       )}
 
-      {more.tracks.length > 0 && (
+      {(more.tracks.length > 0 || more.emptyPage) && (
         <section aria-label="Треки">
           <SectionTitle right={lyricsButton}>Треки</SectionTitle>
           {(compact ? more.tracks.slice(0, 5) : more.tracks).map((t, i) => (
