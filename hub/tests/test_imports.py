@@ -61,6 +61,7 @@ async def test_import_matches_hitmoz_after_deezer_miss(monkeypatch, suffix, enab
     monkeypatch.setattr(svc, "deezer", deezer)
     monkeypatch.setattr(svc, "providers", {"hitmoz": hitmoz})
     sources = get_settings().cfg.sources
+    monkeypatch.setattr(sources, "ru", ["hitmos_fm"])
     monkeypatch.setattr(sources, "default", ["hitmoz"] if enabled else ["hitmos_fm"])
 
     result = await catalog_track(track("Example", f"Midnight{suffix}"))

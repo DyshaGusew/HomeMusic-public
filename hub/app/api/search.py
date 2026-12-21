@@ -247,7 +247,7 @@ async def search_tracks(q: str = Query(min_length=1, max_length=512), offset: in
 
 @router.get("/providers", response_model=ProviderSearchOut)
 async def search_providers(q: str = Query(min_length=1), provider: str | None = None,
-                           group: Literal["sources", "reuploads"] | None = None,
+                           group: Literal["sources", "reuploads", "sites", "youtube"] | None = None,
                            user: User = Depends(current_user)):
     """Raw downloadable files. "Artist - Title" is split for ranking; otherwise results keep provider order.
     `group`: only the regular sources, or only re-uploads by small channels (slower: SoundCloud takes seconds).
@@ -261,6 +261,9 @@ async def search_providers(q: str = Query(min_length=1), provider: str | None = 
         n for n in configured
         if n != "soulseek" and (group is None or (n in reuploads) == (group == "reuploads"))
     ]
+    # Split the regular group for progressive rendering. Never re-enable a disabled provider.
+    if not provider and group in ("sites", "youtube"):
+        names = [name for name in names if (name == "ytdlp") == (group == "youtube")]
     out = ProviderSearchOut()
 
     async def one(name: str):

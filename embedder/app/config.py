@@ -2,7 +2,9 @@
 
 import os
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 
 def _env(name: str, default: str) -> str:
@@ -47,6 +49,24 @@ class Settings:
     # idle queue poll; a POST /embed wakes the worker at once
     poll_s: float = field(default_factory=lambda: float(_env("EMBEDDER_POLL_S", "5")))
     disable_worker: bool = field(default_factory=lambda: _env("EMBEDDER_DISABLE_WORKER", "") in ("1", "true"))
+
+    hours: str = field(default_factory=lambda: _env("EMBEDDER_HOURS", ""))
+    timezone: str = field(default_factory=lambda: _env("EMBEDDER_TIMEZONE", "UTC"))
+
+    def __post_init__(self) -> None:
+        if self.hours:
+            start, end = map(int, self.hours.split("-"))
+            if not (0 <= start < 24 and 0 <= end < 24 and start != end):
+                raise ValueError("EMBEDDER_HOURS expects distinct hours from 00 to 23, e.g. 01-06")
+            ZoneInfo(self.timezone)
+
+    def analysis_allowed(self, now: datetime | None = None) -> bool:
+        if not self.hours:
+            return True
+        start, end = map(int, self.hours.split("-"))
+        zone = ZoneInfo(self.timezone)
+        hour = (now.astimezone(zone) if now else datetime.now(zone)).hour
+        return start <= hour < end if start < end else hour >= start or hour < end
 
     @property
     def db_path(self) -> Path:

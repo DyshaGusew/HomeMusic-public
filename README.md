@@ -419,7 +419,7 @@ curl http://localhost:8080/healthz
 - ID треков Navidrome стабильны: Хаб пишет в файлы теги `HOMEMUSIC_TRACK_ID` / `HOMEMUSIC_ALBUM_ID`, из них Navidrome
   строит свои ID (`navidrome/navidrome.toml`). Не меняйте `PID.*` без бэкапа базы Navidrome.
 - Источники и лимиты — `config.yaml` (порядок источников для русской и остальной музыки — для русской по умолчанию
-  hitmos.fm → SoundCloud → перезаливы YouTube → YouTube Music; `sources.uploaded_before` — файлы SoundCloud,
+  Hitmoz → Hitmos.fm → SoundCloud → перезаливы YouTube → YouTube Music; `sources.uploaded_before` — файлы SoundCloud,
   загруженные с 2026-05-01, не берутся; источники перезаливов
   без цензуры `sources.reuploads` — YouTube и SoundCloud, домены hitmoz, пороги сопоставления). `sources.download_fallback`
   (по умолчанию `[soundcloud]`, `[]` отключает) — резерв полной записи для загрузки и прослушивания после отказа обычных источников, в том числе
@@ -429,8 +429,18 @@ curl http://localhost:8080/healthz
   запасной вариант — Ollama `qwen3-vl:8b`).
 - Оценка распознавания скриншотов — [eval/README.md](eval/README.md).
 
-Если в существующем `config.yaml` прописан `hitmoz`, для немецкого сервера обновите `sources.ru` и `sources.default`
-по `config.example.yaml`. Список `hitmoz.domains` пригодится, если доступ к зеркалам появится и вы вернёте источник в списки.
+Для уже установленного сервера обновите только два списка в `config.yaml` и перезапустите Hub.
+Остальные настройки, включая каталоги и прокси, можно оставить как есть.
+
+```yaml
+sources:
+  ru: [hitmoz, hitmos_fm, soundcloud, yt_reupload, ytdlp]
+  default: [hitmoz, hitmos_fm, ytdlp]
+```
+
+При воспроизведении поиск идёт параллельно. Если Hitmos.fm уже нашёл подходящий файл, плеер ждёт
+ответ Hitmoz ещё до 350 мс, затем пробует Hitmos.fm. Если зеркала Hitmoz недоступны из вашей сети,
+удалите `hitmoz` из обоих списков. Поиск по каталогу Deezer и локальной библиотеке сохраняется.
 
 ## Сервис `embedder` (звуковые векторы для миксов)
 

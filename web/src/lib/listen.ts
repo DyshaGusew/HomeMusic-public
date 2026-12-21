@@ -162,7 +162,9 @@ let pendingSeek = 0;
 let resolving: AbortController | null = null;
 let prefetching: { key: string; controller: AbortController } | null = null;
 let prefetchRequest = Promise.resolve();
-const PREFETCH_TRACKS = 5;
+const PREFETCH_TRACKS = 12;
+const LOCAL_TRACKS = 5; // keep the browser's audio budget unchanged
+const HUB_PARALLEL = 3;
 const LOCAL_PREFETCH_MAX = 8 * 1024 ** 2;
 const IOS_BROWSER = STANDALONE && (/iPhone|iPad|iPod/.test(navigator.userAgent)
   || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1));
@@ -498,7 +500,7 @@ function refreshInfo() {
   );
 }
 
-/** Warm the next files on the Hub one at a time while playback can continue. */
+/** Warm upcoming files in parallel while playback can continue. */
 function prefetchNext() {
   prefetchIosNext();
   if ((state.phase !== 'playing' && !(IOS_BROWSER && listenBusy())) || (state.repeat === 'one' && !onWave())) {
@@ -514,18 +516,21 @@ function prefetchNext() {
     .filter((ref) => ref !== state.track?.ref && (STANDALONE || !ref.startsWith('nd:')));
   const libraryRefs = new Set(upcoming.filter((track) => STANDALONE
     && (track.ref.startsWith('nd:') || (quality && track.nd_song_id))).map((track) => track.ref));
-  const key = JSON.stringify([quality, refs, [...libraryRefs]]);
+  const local = refs.filter((ref) => libraryRefs.has(ref)).slice(0, LOCAL_TRACKS);
+  const remote = refs.filter((ref) => !libraryRefs.has(ref));
+  const key = JSON.stringify([quality, local, remote]);
   if (prefetching?.key === key) return;
   stopPrefetch();
   for (const ref of localPrefetched.keys()) {
-    if (!refs.includes(ref) && ref !== iosPrefetch?.ref) localPrefetched.delete(ref);
+    if (!local.includes(ref) && ref !== iosPrefetch?.ref) localPrefetched.delete(ref);
   }
   if (!refs.length) return;
   const plan = { key, controller: new AbortController() };
   const { signal } = plan.controller;
   prefetching = plan;
-  const warm = async (library: boolean) => {
-    for (const ref of refs.filter((ref) => libraryRefs.has(ref) === library)) {
+  const warm = async (queue: string[], library: boolean) => {
+    // Each worker claims the next distinct ref before yielding to the network.
+    for (let ref = queue.shift(); ref !== undefined; ref = queue.shift()) {
       if (signal.aborted) return;
       try {
         if (library) {
@@ -538,7 +543,11 @@ function prefetchNext() {
   };
   // A slow catalog source must not block downloading the next library track.
   prefetchRequest = prefetchRequest.then(async () => {
-    if (!signal.aborted) await Promise.all([warm(true), warm(false)]);
+    if (signal.aborted) return;
+    await Promise.all([
+      warm(local, true),
+      ...Array.from({ length: Math.min(HUB_PARALLEL, remote.length) }, () => warm(remote, false)),
+    ]);
   });
 }
 
@@ -598,7 +607,7 @@ let screenObserver: IntersectionObserver | null = null;
 let sendTimer: ReturnType<typeof setTimeout> | undefined;
 let lastSent = '';
 let firstRef: string | null = null;
-const SEND_DELAY_MS = 300;
+const SEND_DELAY_MS = 180;
 
 function observer(): IntersectionObserver | null {
   if (screenObserver || typeof IntersectionObserver === 'undefined') return screenObserver;
@@ -611,7 +620,7 @@ function observer(): IntersectionObserver | null {
       }
       scheduleSend();
     },
-    { rootMargin: '0px 0px 25% 0px' }, // a little ahead of scrolling down
+    { rootMargin: '0px 0px 100% 0px' }, // a little ahead of scrolling down
   );
   return screenObserver;
 }

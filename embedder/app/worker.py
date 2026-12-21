@@ -169,17 +169,22 @@ class Worker:
         while True:
             try:
                 if pending is None:
+                    if not self.s.analysis_allowed():
+                        if self.engine.model:
+                            await self.engine.unload()
+                        await asyncio.sleep(self.s.poll_s)
+                        continue
                     if not self.store.pending():
                         await self._idle()
                         continue
-                    if not await self._load_or_wait():
+                    if not await self._load_or_wait() or not self.s.analysis_allowed():
                         continue
                     items = self.store.claim(self.s.batch)
                     if not items:
                         continue
                     pending = asyncio.create_task(self.prepare(items))
                 prepared = await pending
-                nxt = self.store.claim(self.s.batch)
+                nxt = self.store.claim(self.s.batch) if self.s.analysis_allowed() else []
                 pending = asyncio.create_task(self.prepare(nxt)) if nxt else None
                 await self.embed(prepared)
             except asyncio.CancelledError:

@@ -339,7 +339,7 @@ export const api = {
   searchTracks: (q: string, offset: number, signal?: AbortSignal) =>
     cachedGet<SearchTracksOut>(withQuery('/api/search/tracks', { q, offset }), signal),
   /** `group`: only the regular sources, or only re-uploads by small channels (slower). */
-  searchProviders: (q: string, signal?: AbortSignal, group?: 'sources' | 'reuploads') =>
+  searchProviders: (q: string, signal?: AbortSignal, group?: 'sources' | 'reuploads' | 'sites' | 'youtube') =>
     cachedGet<ProviderSearchOut>(withQuery('/api/search/providers', { q, group }), signal),
   artist: (ref: string, signal?: AbortSignal, fresh = false) =>
     cachedGet<ArtistPageOut>(`/api/catalog/artist/${enc(ref)}`, signal, fresh),

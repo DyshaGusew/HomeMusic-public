@@ -55,8 +55,9 @@ async def test_provider_health_respects_configured_sources(tmp_path, monkeypatch
     from app import housekeeping
 
     cfg = AppConfig()
-    if enabled:
-        cfg.sources.default.append("hitmoz")
+    if not enabled:
+        cfg.sources.ru.remove("hitmoz")
+        cfg.sources.default.remove("hitmoz")
     settings = SimpleNamespace(cfg=cfg, static_dir=tmp_path)
     hitmoz = SimpleNamespace(health=AsyncMock(return_value={"ok": True}), search=AsyncMock(return_value=[object()]))
     hitmos = SimpleNamespace(search=AsyncMock(return_value=[object()]))

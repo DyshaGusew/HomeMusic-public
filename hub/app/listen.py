@@ -63,6 +63,7 @@ from app.jobs.downloads import (
     search_provider,
 )
 from app.library.owned import find_existing
+from app.matching.normalize import is_russian_query
 from app.matching.select import rank_candidates
 from app.models import Track
 from app.net import Priority, in_background, make_client, priority_context
@@ -83,12 +84,12 @@ PREVIEW_S = 30
 SEARCH_LIMIT = 4
 PROBE_RANGE = "bytes=0-0"
 HEARD_CHECK_WAIT_S = 10  # a download waits this long for the check of the file just heard
-PREFETCH_WORKERS = 3
+PREFETCH_WORKERS = 6
 PREFETCH_MAX = 40  # tracks per user
 _PLAYABLE_TYPES = ("audio/", "video/")  # googlevideo may label audio-only formats video/*
 LOCAL_DIR = "listen"  # under staging: server copies, and copies of files of sources without plain HTTP audio
 LOCAL_KEEP_S = MEM_TTL_S  # a copy, since its last use
-LOCAL_MAX_BYTES = 500 * 2**20
+LOCAL_MAX_BYTES = 2 * 2**30
 LOCAL_MEDIA_TYPES = {".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".mp4": "audio/mp4", ".aac": "audio/aac",
                      ".opus": "audio/ogg", ".ogg": "audio/ogg", ".oga": "audio/ogg", ".webm": "audio/webm",
                      ".flac": "audio/flac", ".wav": "audio/wav", ".aiff": "audio/aiff", ".aif": "audio/aiff"}
@@ -396,14 +397,19 @@ def warm_light(refs: list[str]) -> None:
 
 
 async def _warm_light(refs: list[str]) -> None:
-    for ref in refs:
-        try:
-            c = await choose(ref, background=True)
-            await _warm_light_choice(c, MOBILE)
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            log.info("listen %s: no light copy: %r", ref, e)
+    pending = iter(refs)
+
+    async def worker() -> None:
+        for ref in pending:
+            try:
+                c = await choose(ref, background=True)
+                await _warm_light_choice(c, MOBILE)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                log.info("listen %s: no light copy: %r", ref, e)
+
+    await asyncio.gather(*(worker() for _ in range(min(len(refs), light.ENCODERS - 1))))
 
 
 async def _warm_light_choice(c: Choice, quality: str) -> None:
@@ -776,16 +782,18 @@ async def _resolve_deezer(ref: str, id_: str, probe: bool, *, full_only: bool = 
     if path:
         return Choice(ref, "library", q.artist, q.title, q.duration_s, path=path, nd_song_id=nd_song_id, query=query)
 
-    # the same steps as handle_download_item: Cyrillic original, source order, ranking
-    try:
-        meta = await asyncio.wait_for(complete_meta(meta_from_catalog(t)), META_TIMEOUT_S)
-    except TimeoutError:
-        meta = {}
-    try:
-        q, pq = await asyncio.wait_for(russian_original(q, meta.get("upc")), NAME_TIMEOUT_S)
-    except TimeoutError:
-        from app.catalog.yandex import cis_release
-        pq = q.model_copy(update={"lang": "ru"}) if cis_release(meta.get("upc"), q.isrc) else q
+    # Album UPC only helps classify Latin names. Cyrillic already selects the Russian providers.
+    pq = q
+    if not is_russian_query(q):
+        try:
+            meta = await asyncio.wait_for(complete_meta(meta_from_catalog(t)), META_TIMEOUT_S)
+        except TimeoutError:
+            meta = {}
+        try:
+            q, pq = await asyncio.wait_for(russian_original(q, meta.get("upc")), NAME_TIMEOUT_S)
+        except TimeoutError:
+            from app.catalog.yandex import cis_release
+            pq = q.model_copy(update={"lang": "ru"}) if cis_release(meta.get("upc"), q.isrc) else q
 
     def full(cands: list[Candidate]) -> Choice:
         return Choice(ref, "full", q.artist, q.title, q.duration_s or cands[0].duration_s, candidate=cands[0],
@@ -812,6 +820,7 @@ async def _resolve_deezer(ref: str, id_: str, probe: bool, *, full_only: bool = 
 META_TIMEOUT_S = 1.5
 NAME_TIMEOUT_S = 3.0
 SEARCH_TIMEOUT_S = 5.0
+MIRROR_GRACE_S = 0.35
 # A YouTube file takes ~8 s to extract, then its URL may wait for an ad before the video (`ytdlp.MAX_AD_WAIT_S`)
 OPEN_TIMEOUT_S = 25.0
 
@@ -853,6 +862,15 @@ async def _search_sources(
 
     timer = loop.call_later(SEARCH_TIMEOUT_S, expire)
     try:
+        # Give Hitmoz a head start in ranking, but don't stall a ready Hitmos.fm match.
+        # Keep both searches alive: if the quicker file fails the probe we still need the other.
+        if [p.name for p, _ in searches[:2]] == ["hitmoz", "hitmos_fm"]:
+            first, second = searches[0][1], searches[1][1]
+            await asyncio.wait((first, second, deadline), return_when=asyncio.FIRST_COMPLETED)
+            if not first.done() and not deadline.done() and second.result():
+                await asyncio.wait((first, deadline), timeout=MIRROR_GRACE_S, return_when=asyncio.FIRST_COMPLETED)
+                if not first.done():
+                    searches[0], searches[1] = searches[1], searches[0]
         for provider, task in searches:
             await asyncio.wait((task, deadline), return_when=asyncio.FIRST_COMPLETED)
             if deadline.done() and task in deadline.result():

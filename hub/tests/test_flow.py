@@ -497,6 +497,17 @@ async def test_provider_search_groups(env):
     sources.default = ["hitmos_fm"]
     assert await providers() == ["yt_reupload"]
     assert await providers(provider="hitmoz") == ["hitmoz"]
+    assert await providers(group="sites") == []
+    from app.services import svc
+
+    svc.providers["ytdlp"] = FakeProvider("ytdlp", lambda q: [
+        c.model_copy(update={"provider": "ytdlp"}) for c in found(q)
+    ])
+    assert await providers(group="youtube") == []
+    sources.default = ["hitmoz", "ytdlp"]
+    assert await providers(group="sites") == ["hitmoz"]
+    assert await providers(group="youtube") == ["ytdlp"]
+    assert await providers(group="sources") == ["hitmoz", "ytdlp"]
 
 
 async def test_picked_reupload_gets_catalog_tags(env):

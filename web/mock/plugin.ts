@@ -1119,7 +1119,11 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<boolea
     const title = q.slice(0, 1).toUpperCase() + q.slice(1);
     const sources = group === 'reuploads' ? [] : [0, 1, 2].map((i) => hitmozCand('Три дня дождя', title, i));
     if (group === 'reuploads') await delay(1500); // SoundCloud is slow
-    const reuploads = group === 'sources' ? [] : [0, 1, 2].map((i) => reuploadCand('Три дня дождя', title, i));
+    const reuploads = group && group !== 'reuploads' ? [] : [0, 1, 2].map((i) => reuploadCand('Три дня дождя', title, i));
+    if (group === 'youtube') {
+      await delay(800);
+      for (const c of sources) c.provider = 'ytdlp';
+    }
     for (const c of [...sources, ...reuploads]) shownFiles.set(`file:${c.provider}:${c.provider_id}`, c);
     return send(res, 200, { candidates: [...sources, ...reuploads], errors: [] }), true;
   }

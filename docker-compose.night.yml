@@ -1,0 +1,18 @@
+# Use with docker-compose.prod.yml instead of docker-compose.home.yml.
+services:
+  hub:
+    environment:
+      MIX_EMBED_WAIT_S: "0"
+  embedder:
+    build:
+      args:
+        CPU_ONLY: "1"
+    cpus: 2.0
+    mem_limit: 9g
+    memswap_limit: 10g
+    environment:
+      EMBEDDER_HOURS: ${EMBEDDER_HOURS:-01-06}
+      EMBEDDER_TIMEZONE: ${TIMEZONE:-Europe/Moscow}
+      EMBEDDER_BATCH: "4"
+      EMBEDDER_CLIP_BATCH: "1"
+      EMBEDDER_MIN_FREE_GPU_MB: ${EMBEDDER_MIN_FREE_GPU_MB:-5000}

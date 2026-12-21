@@ -17,8 +17,8 @@ DOWNLOAD_AAC_KBPS = 160
 class SourcesCfg(BaseModel):
     # Russian tracks: official YouTube Music copies are often edited since the 2026 law, so they come last,
     # after SoundCloud and re-uploads by small channels
-    ru: list[str] = ["hitmos_fm", "soundcloud", "yt_reupload", "ytdlp"]
-    default: list[str] = ["hitmos_fm", "ytdlp"]
+    ru: list[str] = ["hitmoz", "hitmos_fm", "soundcloud", "yt_reupload", "ytdlp"]
+    default: list[str] = ["hitmoz", "hitmos_fm", "ytdlp"]
     # Tried only by downloads, after regular sources fail; never part of page prefetch.
     download_fallback: list[str] = ["soundcloud"]
     # re-uploads by small channels: an explicit Russian track takes one when no copy above is known to be uncensored

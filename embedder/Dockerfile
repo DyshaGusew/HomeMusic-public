@@ -12,8 +12,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certi
 COPY --from=ghcr.io/astral-sh/uv:0.10.8 /uv /usr/local/bin/uv
 WORKDIR /app
 COPY pyproject.toml uv.lock ./
+# "gpu" is the dependency group for the real model. Select the CPU wheels inside this build only.
+ARG CPU_ONLY=0
+RUN if [ "$CPU_ONLY" = "1" ]; then sed -i 's/cu128/cpu/g' pyproject.toml && uv lock; fi
 RUN uv sync --frozen --no-dev --extra gpu --no-install-project
-COPY . ./
+COPY app/ ./app/
 RUN rm -rf /app/.venv && uv sync --frozen --no-dev --extra gpu
 EXPOSE 8090
 CMD ["uvicorn", "app.main:create_app", "--factory", "--host", "0.0.0.0", "--port", "8090", "--no-access-log"]

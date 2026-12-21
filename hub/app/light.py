@@ -35,7 +35,7 @@ LIGHT_DIR = "listen-light"  # under staging
 LIGHT_KBPS = 160
 HEAVY_KBPS = 192  # a file above this is re-encoded
 MAX_BYTES = 2500 * 2**20
-ENCODERS = 3  # ffmpeg processes at once; background work takes all but one, which a user's request may take
+ENCODERS = 4  # ffmpeg processes at once; background work takes all but one, which a user's request may take
 WAIT_S = 1.5  # a stream waits this long for a copy that is not ready, then serves the original
 WAIT_AHEAD_S = 25.0  # a track loaded ahead (nobody waits for its first byte) waits longer
 STICKY_S = 600  # after an original was served in place of a copy, the same source keeps getting it this long
@@ -197,7 +197,8 @@ async def _encode(src: Path, key: str) -> Path:
                 _failed[key] = time.monotonic()
                 log.warning("light %s: not encoded: %r", src.name, e)
             raise
-        log.info("light %s: %d → %d KB (%.1f s)", src.name, src.stat().st_size // 1024, dest.stat().st_size // 1024,
+        sizes = await asyncio.to_thread(lambda: (src.stat().st_size, dest.stat().st_size))
+        log.info("light %s: %d → %d KB (%.1f s)", src.name, sizes[0] // 1024, sizes[1] // 1024,
                  time.monotonic() - t0)
     await asyncio.to_thread(prune, root(), MAX_BYTES, {copy_path(k).name for k in _jobs} | {dest.name})
     return dest

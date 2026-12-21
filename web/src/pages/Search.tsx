@@ -121,7 +121,7 @@ export function SearchPage({ initialQuery, initialTab }: { initialQuery: string;
       ) : tab === 'catalog' ? (
         <CatalogResults q={dq} editing={dq !== q.trim()} />
       ) : tab === 'files' ? (
-        <ProviderResults q={dq} />
+        <ProviderResults key={dq} q={dq} />
       ) : (
         <ReuploadResults q={dq} />
       )}
@@ -489,11 +489,12 @@ function LibraryTrackRow({ t, onPlay }: { t: LibTrackOut; onPlay?: () => void })
 
 /** Raw files from the regular sources. */
 function ProviderResults({ q }: { q: string }) {
-  const res = useAsync<ProviderSearchOut>((s) => api.searchProviders(q, s, 'sources'), [q]);
+  const sites = useAsync((s) => api.searchProviders(q, s, 'sites'), [q]);
+  const youtube = useAsync((s) => api.searchProviders(q, s, 'youtube'), [q]);
   return (
     <div className="pb-4">
       <p className="px-4 pt-1 text-xs text-muted">Выберите конкретный файл, если автоматический выбор не подходит. Кнопка ▷ запускает предпрослушивание.</p>
-      <FileResults res={res} skeleton={6} empty={<Empty icon="search" title="Файлы не найдены" />} />
+      <FileResults groups={[sites, youtube]} skeleton={6} empty={<Empty icon="search" title="Файлы не найдены" />} />
     </div>
   );
 }
@@ -506,12 +507,12 @@ function ReuploadResults({ q }: { q: string }) {
       <p className="px-4 pt-1 text-xs text-muted">
         Копии с маленьких каналов YouTube и SoundCloud: там выкладывают треки, которые после закона 2026 года отредактировали в официальных версиях. Перед скачиванием их можно послушать.
       </p>
-      <FileResults res={res} skeleton={4} empty={<Empty icon="search" title="Перезаливов не нашлось" />} />
+      <FileResults groups={[res]} skeleton={4} empty={<Empty icon="search" title="Перезаливов не нашлось" />} />
     </div>
   );
 }
 
-function FileResults({ res, skeleton, empty }: { res: AsyncState<ProviderSearchOut>; skeleton: number; empty: ReactNode }) {
+function FileResults({ groups, skeleton, empty }: { groups: AsyncState<ProviderSearchOut>[]; skeleton: number; empty: ReactNode }) {
   const [queued, setQueued] = useState<Record<string, 'busy' | 'done'>>({});
 
   const download = async (c: Candidate) => {
@@ -527,18 +528,20 @@ function FileResults({ res, skeleton, empty }: { res: AsyncState<ProviderSearchO
     });
   };
 
-  if (res.loading) return <SkeletonRows n={skeleton} />;
-  if (res.error) return <ErrorState text={res.error} onRetry={() => res.reload()} />;
-  const data = res.data;
-  if (!data) return null;
+  const pending = groups.some((g) => g.loading);
+  const data = {
+    candidates: groups.flatMap((g) => g.loading || g.error ? [] : g.data?.candidates ?? []),
+    errors: groups.flatMap((g) => g.loading || g.error ? [] : g.data?.errors ?? []),
+  };
   return (
     <>
+      {groups.map((g, i) => g.error && <ErrorState key={i} text={g.error} onRetry={() => g.reload()} />)}
       {data.errors.length > 0 && (
         <div className="px-4 pt-2">
           <Notice>{data.errors.join('. ')}</Notice>
         </div>
       )}
-      {!data.candidates.length && empty}
+      {!pending && !data.candidates.length && groups.every((g) => !g.error) && empty}
       <ul className="divide-y divide-line/60">
         {data.candidates.map((c) => {
           const key = `${c.provider}:${c.provider_id}`;
@@ -549,6 +552,7 @@ function FileResults({ res, skeleton, empty }: { res: AsyncState<ProviderSearchO
           );
         })}
       </ul>
+      {pending && <SkeletonRows n={data.candidates.length ? 2 : skeleton} />}
     </>
   );
 }

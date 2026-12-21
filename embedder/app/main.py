@@ -364,6 +364,8 @@ def create_app(settings: Settings | None = None, factory: Callable[[Settings], M
     @app.post("/text", response_model=TextOut, dependencies=[Depends(auth)])
     async def text(body: TextIn, st=Depends(state)):
         e: Engine = st.engine
+        if not e.settings.analysis_allowed():
+            raise HTTPException(503, "outside configured analysis hours")
         try:
             q = (await e.run(lambda m, t: m.embed_text(t), [body.text]))[0]
         except Exception as ex:

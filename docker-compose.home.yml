@@ -1,0 +1,12 @@
+# Merge with docker-compose.prod.yml. The host already runs Caddy.
+services:
+  hub:
+    depends_on: !override
+      navidrome:
+        condition: service_started
+      youtube-pot:
+        condition: service_healthy
+    environment:
+      EMBEDDER_URL: ""
+  embedder:
+    profiles: [audio-analysis]

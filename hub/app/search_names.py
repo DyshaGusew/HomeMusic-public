@@ -27,11 +27,17 @@ def words(text: str) -> tuple[str, ...]:
     return tuple(to_latin(catalog_query(text)).split())
 
 
+@lru_cache(maxsize=32768)
+def _name_parts(fields: tuple[str, ...]) -> tuple[tuple[tuple[str, ...], ...], frozenset[str]]:
+    # Fuzzy searches revisit the same library for each spelling. A metadata edit changes the key.
+    parts = tuple(words(field) for field in fields if field)
+    return parts, frozenset(word for part in parts for word in part)
+
+
 def name_score(query: tuple[str, ...], *fields: str) -> float:
     if not query:
         return 0
-    parts = [words(field) for field in fields if field]
-    candidates = set(word for part in parts for word in part)
+    parts, candidates = _name_parts(fields)
     if not candidates:
         return 0
     scores = []
@@ -47,7 +53,7 @@ def name_score(query: tuple[str, ...], *fields: str) -> float:
             scores.append(best / 100)
         else:
             return 0
-    exact_field = any(part == query for part in parts)
+    exact_field = query in parts
     return sum(scores) / len(scores) + (0.12 if exact_field else 0)
 
 

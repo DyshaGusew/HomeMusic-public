@@ -748,10 +748,11 @@ async def test_nothing_to_play(env):
 
 async def test_owned_track_plays_the_library_file(env, monkeypatch):
     from unittest.mock import AsyncMock
-    from app.services import svc
+
     from app.db import session_scope
     from app.matching.normalize import fingerprint
     from app.models import Track
+    from app.services import svc
 
     rel = "Кино/1988 - Группа крови/1-01 - Группа крови.mp3"
     f = env["music"] / "library" / rel
@@ -996,3 +997,43 @@ async def test_wave_track_is_ready_before_stream_copy_finishes(monkeypatch, tmp_
     await copy.changed()
     assert await asyncio.wait_for(check, 1)
     assert not copy.done
+
+
+def test_home_sources_keep_youtube_after_russian_sites():
+    from pathlib import Path
+
+    from app.config import AppConfig, load_app_config
+
+    example = load_app_config(Path(__file__).resolve().parents[2] / "config.example.yaml")
+    assert example.sources == AppConfig().sources
+    for order in (example.sources.ru, example.sources.default):
+        assert order[:2] == ["hitmoz", "hitmos_fm"]
+        assert "ytdlp" in order[2:]
+
+
+@pytest.mark.parametrize("opens", [True, False])
+async def test_ready_hitmos_does_not_wait_for_slow_hitmoz_unless_probe_fails(env, monkeypatch, opens):
+    from app import listen
+
+    release = asyncio.Event()
+
+    async def delayed(q, limit):
+        await release.wait()
+        return [cand("1", "https://cdn.test/good.mp3")]
+
+    async def check(choice):
+        if choice.candidate.provider == "hitmos_fm":
+            release.set()
+            return opens
+        return True
+
+    async def unnecessary_meta(meta):
+        pytest.fail("A Cyrillic query needs no album lookup")
+
+    monkeypatch.setattr(listen, "complete_meta", unnecessary_meta)
+    monkeypatch.setattr(listen, "MIRROR_GRACE_S", 0.01)
+    monkeypatch.setattr(listen, "_opens_bounded", check)
+    monkeypatch.setattr(env["hm"], "search", delayed)
+    env["fm"].cands = [cand("2", "https://cdn.test/fm.mp3", provider="hitmos_fm")]
+    choice = await asyncio.wait_for(listen.choose("dz:100", probe=True), timeout=1)
+    assert choice.candidate.provider == ("hitmos_fm" if opens else "hitmoz")
