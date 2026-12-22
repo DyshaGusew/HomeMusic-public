@@ -20,7 +20,7 @@ from .config import Settings
 from .db import Store
 from .geometry import MAX_DIM, Geometry, facet_cosines, facets, fit_axes, project
 from .geometry import similarity as similarity_v2
-from .models import Model, load_model
+from .models import Model
 from .search import Index, _center, score
 from .worker import Engine, Worker
 
@@ -251,7 +251,7 @@ def model_name(settings: Settings) -> str:
     return "fake" if settings.model == "fake" else settings.model_repo
 
 
-def create_app(settings: Settings | None = None, factory: Callable[[Settings], Model] = load_model) -> FastAPI:
+def create_app(settings: Settings | None = None, factory: Callable[[Settings], Model] | None = None) -> FastAPI:
     settings = settings or Settings()
 
     @asynccontextmanager
@@ -275,8 +275,7 @@ def create_app(settings: Settings | None = None, factory: Callable[[Settings], M
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
             await client.aclose()
-            if engine.model:
-                engine.model.close()
+            await engine.unload()
             app.state.geometry.clear()
             store.close()
 

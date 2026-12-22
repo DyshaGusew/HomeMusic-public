@@ -14,6 +14,7 @@ import numpy as np
 from . import audio
 from .config import Settings
 from .db import Item, Store
+from .inference import ModelProcess
 from .models import GpuBusy, Model
 
 log = logging.getLogger("embedder.worker")
@@ -22,7 +23,7 @@ log = logging.getLogger("embedder.worker")
 class Engine:
     """One model at a time. `state`: idle (not loaded) | loading | ready | error."""
 
-    def __init__(self, settings: Settings, factory: Callable[[Settings], Model], *, name: str):
+    def __init__(self, settings: Settings, factory: Callable[[Settings], Model] | None, *, name: str):
         self.settings = settings
         self.factory = factory
         # vectors are stored and compared under this name; it does not depend on the device
@@ -31,48 +32,75 @@ class Engine:
         self.state = "idle"
         self.error: str | None = None
         self.last_used = time.monotonic()
-        self._lock = asyncio.Lock()
         # serializes model calls: the worker's batches and /text share one model
         self.busy = asyncio.Lock()
 
     async def ensure(self) -> Model:
+        async with self.busy:
+            return await self._ensure()
+
+    async def _ensure(self) -> Model:
         self.last_used = time.monotonic()
         if self.model:
-            return self.model
-        async with self._lock:
-            if self.model:
+            if not isinstance(self.model, ModelProcess) or self.model.process.is_alive():
                 return self.model
-            self.state, self.error = "loading", None
-            t = time.monotonic()
-            try:
+            await self._close()
+        self.state, self.error = "loading", None
+        t = time.monotonic()
+        child = None
+        try:
+            if self.factory is None:
+                child = ModelProcess(self.settings)
+                await asyncio.to_thread(child.ready)
+                self.model = child
+            else:
+                # Explicit factories let tests inject an in-memory model.
                 self.model = await asyncio.to_thread(self.factory, self.settings)
-            except GpuBusy as e:  # expected while the owner's job holds the card: no traceback every retry
-                self.state, self.error = "error", f"{type(e).__name__}: {e}"
-                log.warning("model not loaded: %s", e)
-                raise
-            except Exception as e:
-                self.state, self.error = "error", f"{type(e).__name__}: {e}"
+        except (Exception, asyncio.CancelledError) as exc:
+            if child is not None:
+                await asyncio.to_thread(child.close, abort=True)
+            self.state, self.error = "error", f"{type(exc).__name__}: {exc}"
+            if isinstance(exc, GpuBusy):
+                log.warning("model not loaded: %s", exc)
+            elif not isinstance(exc, asyncio.CancelledError):
                 log.exception("model load failed")
-                raise
-            self.state = "ready"
-            log.info("model %s loaded on %s in %.1f s", self.name, self.model.device, time.monotonic() - t)
-            return self.model
+            raise
+        self.last_used = time.monotonic()
+        self.state = "ready"
+        log.info("model %s loaded on %s in %.1f s", self.name, self.model.device, time.monotonic() - t)
+        return self.model
 
-    async def unload(self) -> None:
-        async with self._lock, self.busy:
-            if self.model:
-                await asyncio.to_thread(self.model.close)
+    async def _close(self, *, abort: bool = False) -> None:
+        model = self.model
+        if model is not None:
+            kwargs = {"abort": abort} if isinstance(model, ModelProcess) else {}
+            closing = asyncio.create_task(asyncio.to_thread(model.close, **kwargs))
+            try:
+                await asyncio.shield(closing)
+            except asyncio.CancelledError:
+                # Shutdown must not race a second close against the same pipe.
+                await closing
+                raise
+            finally:
                 self.model = None
                 self.state = "idle"
-                log.info("model unloaded (idle)")
+            log.info("model unloaded")
+
+    async def unload(self) -> None:
+        async with self.busy:
+            await self._close()
 
     async def run(self, fn: Callable, *args):
-        """A model call in a thread, one at a time."""
-        model = await self.ensure()
         async with self.busy:
-            self.last_used = time.monotonic()
+            model = await self._ensure()
             try:
                 return await asyncio.to_thread(fn, model, *args)
+            except (Exception, asyncio.CancelledError) as exc:
+                # A cancelled pipe exchange cannot be reused for a different request.
+                if isinstance(model, ModelProcess):
+                    await self._close(abort=True)
+                    self.state, self.error = "error", f"{type(exc).__name__}: {exc}"
+                raise
             finally:
                 self.last_used = time.monotonic()
 

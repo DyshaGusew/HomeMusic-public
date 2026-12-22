@@ -74,3 +74,16 @@ nohup bash scripts/analysis-catchup.sh > "$HOME/homemusic-analysis.log" 2>&1 < /
 docker compose exec -T embedder python -m app.catchup stop
 docker compose up -d --no-deps embedder
 ```
+
+### Память анализатора
+
+Модель для аудио и текста работает в отдельном процессе внутри контейнера embedder.
+По окончании окна анализа или после EMBEDDER_IDLE_UNLOAD_S секунд простоя (по умолчанию 300)
+процесс завершается. Значение 0 отключает выгрузку по простою. Векторы остаются в SQLite,
+и поиск по готовым векторам работает без загрузки модели. Следующий анализ потребует
+времени на запуск модели. Проверить процессы и память можно командами
+
+```bash
+docker compose top embedder
+docker stats --no-stream homemusic_embedder
+```
