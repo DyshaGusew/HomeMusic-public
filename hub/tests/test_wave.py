@@ -371,8 +371,11 @@ async def test_a_wave_hands_out_five_and_learns_from_what_was_played(env, monkey
     refs = [t["ref"] for t in w2["tracks"]]
     assert w2["recorded"]["accepted"] == 2 and len(refs) == 5
     assert first["ref"] not in refs  # played: never again
-    assert seen["radio"] == [first["ref"]] and "dz:7000" in refs  # the radio of the finished track joined the pool
-    assert next(t for t in w2["tracks"] if t["ref"] == "dz:7000")["generator"] == "session_radio"
+    assert seen["radio"] == [first["ref"]]
+    st = wave._rt[sid].state
+    suggestion = st.pool.get("dz:7000") or st.out["dz:7000"]
+    assert suggestion.gens == {wave.FINISH_RADIO: 0}
+    assert st.origins[wave.fp_of(suggestion)] == [first["ref"]]
     async with session_scope() as s:
         events = list((await s.execute(select(PlayEvent).where(PlayEvent.user_id == me))).scalars())
         dl = (await s.execute(select(DownloadItem).where(DownloadItem.status == "queued"))).scalar_one()
@@ -982,3 +985,86 @@ def test_artist_radio_prefers_selected_artist():
     st = state(cand(1), cand(2, "Кино"))
     st.seed_artist = artist_key("Кино")
     assert wave.pick(st, profile(), "normal", {})[0].track.ref == "dz:2"
+
+
+def test_personal_wave_rewards_independent_sources_and_sound():
+    c = cand(1)
+    weights = {"ytm_radio": 1, wave.REPEAT_RADIO: .65, "yandex_wave": 1, "deezer_radio": .7}
+    solo = wave._evidence(c, weights)
+    c.gens = {"deezer_radio": 0}
+    assert wave._evidence(c, weights) == solo < 0
+    c.gens = {"ytm_radio": 0, wave.REPEAT_RADIO: 0}
+    assert wave._evidence(c, weights) + .65 == pytest.approx(solo)
+    c.gens = {"yandex_wave": 0}
+    yandex = wave._evidence(c, weights)
+    assert yandex > solo
+    c.gens["ytm_radio"] = 2
+    both = wave._evidence(c, weights)
+    assert both > yandex
+    c.sim = .5
+    assert wave._evidence(c, weights) > both
+
+
+def test_radio_variety_and_skip_cooldown_survive_reload():
+    radio = [cand(i, score=4) for i in range(10)]
+    other = [cand(i) for i in range(10, 25)]
+    st = state(*radio, *other)
+    for c in radio:
+        c.gens = {wave.REPEAT_RADIO: 0}
+        st.origins[wave.fp_of(c)] = ["dz:seed"]
+    picks = wave.pick(st, profile(), "discover", {}, n=10)
+    assert [i for i, c in enumerate(picks) if c in radio] == [0, 5]
+    for c in radio[:2]:
+        st.offered[c.track.ref] = wave.fp_of(c)
+        st.radio_from[c.track.ref] = ["dz:seed"]
+        x = wave._start(st, c)
+        x.kind, x.position_s = "skip", 2
+    st = wave.State.load(st.dump())
+    assert all(c.gens == {"ytm_radio": 0} for c in wave.pick(st, profile(), "discover", {}))
+    for c in other[:8]:
+        wave._start(st, c)
+    assert wave.REPEAT_RADIO in wave.pick(st, profile(), "discover", {})[0].gens
+    st.pool = {c.track.ref: c for c in radio[2:]}
+    assert len(wave.pick(st, profile(), "discover", {})) == 5
+
+
+@pytest.mark.parametrize("model", ["v1", "v2"])
+async def test_artist_finish_does_not_redirect_radio(env, monkeypatch, model):
+    from app.config import get_settings
+
+    monkeypatch.setattr(get_settings().cfg.mixes, "taste_model", model)
+    seen = fake_sources(monkeypatch, [tr(7000 + i) for i in range(60)], radio=[tr(9000)])
+    client = env["client"]
+    w = (await client.post("/api/wave/start", json={"seed": {"artist_ref": "dz:1"}})).json()
+    sid = w["session_id"]
+    ref = w["tracks"][0]["ref"]
+    endpoint = f"/api/wave/{sid}/next"
+    result = await client.post(endpoint, json={"played": [ev("start", ref), ev("finish", ref, 200)]})
+    assert result.status_code == 200
+    assert not seen["radio"] and not wave._rt[sid].state.pos
+    await client.post(endpoint, json={"played": [ev("like", ref)]})
+    assert seen["radio"] == [ref]
+
+
+def test_personal_finish_gives_smaller_sound_boost_than_repeat_or_like():
+    from app.mixes.taste import TasteTrack
+
+    c = cand(2)
+    st = state(c, played=["Другой"])
+    st.pos = ["dz:1"]
+    p = profile()
+    track = TasteTrack(key="dz:1", finishes=1)
+    p.tracks[track.key] = track
+    scores = []
+
+    def measure():
+        values = {}
+        wave.pick(st, p, "normal", {"dz:1": [1., 0.], c.key: [1., 0.]}, values=values)
+        scores.append(values[c.track.ref])
+
+    measure()
+    track.finishes = 2
+    measure()
+    track.liked = True
+    measure()
+    assert scores[0] < scores[1] < scores[2]

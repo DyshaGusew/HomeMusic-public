@@ -339,6 +339,8 @@ def _calculate(snapshot, *, now, timezone, mode, experiment, version="v2", trace
                     base = -.5
             elif experiment == "P4":
                 base = -max(0.0, min(1.0, (30 - e.position_s) / 20))
+        if e.kind == "finish":
+            t.finishes += 1
         if e.kind == "finish" and experiment == "P5" and recommended(e.context):
             base *= .75
         if e.kind in ("skip", "finish"):

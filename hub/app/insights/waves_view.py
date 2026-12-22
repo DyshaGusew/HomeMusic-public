@@ -108,6 +108,8 @@ async def detail(s: AsyncSession, h: History, sid: str) -> dict[str, Any] | None
     items = h.wave_items.get(sid, [])
     events = sorted([e for a in launch.attempts for e in a.events] + launch.marks, key=lambda e: (e.ts, e.id))
     pairs = [(i.ref, i.nd_song_id) for i in items] + [(e.ref, e.nd_song_id) for e in events]
+    labels = {i.ref: f"{i.artist} — {i.title}" for i in items}
+    radio_from = state.get("radio_from") or {}
     known = {(i.ref, i.nd_song_id): (i.artist, i.title) for i in items}
     name_of = await names.resolve(s, pairs, known)
 
@@ -122,6 +124,7 @@ async def detail(s: AsyncSession, h: History, sid: str) -> dict[str, Any] | None
             "seeds_used": state.get("seeds_used"),
             "items": [{**name(i.ref, i.nd_song_id), "position": i.position, "first_handed_at": i.first_handed_at,
                        "last_handed_at": i.last_handed_at, "handed_count": i.handed_count, "generator": i.generator,
+                       "radio_from": [labels[k] for k in radio_from.get(i.ref, []) if k in labels],
                        "generator_title": generator_title(i.generator), "gens": i.gens, "familiar": i.familiar,
                        "score": i.score, "sim": i.sim, "value": i.value,
                        **launches.outcome(launch.attempts, launch.marks, h.aliases.of(i.ref, i.nd_song_id) | {i.key})}

@@ -462,6 +462,7 @@ export interface WaveOut extends WaveRow {
     first_handed_at: string;
     last_handed_at: string;
     handed_count: number;
+    radio_from?: string[];
     generator: string | null;
     generator_title: string | null;
     gens: Record<string, number> | null;

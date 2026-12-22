@@ -389,10 +389,15 @@ function WaveBody({ w }: { w: WaveOut }) {
           rowKey={(r) => `${r.position}:${r.key}`}
           cols={[
             { label: 'Трек', cell: (r) => `${r.position + 1}. ${trackName(r)}` },
-            { label: 'Генератор', cell: (r) => r.generator_title ?? r.generator ?? '—' },
+            { label: 'Источники', cell: (r) => <div>{[
+              r.generator_title ?? r.generator ?? '—',
+              ...Object.keys(r.gens ?? {}).filter((key) => key !== r.generator).map((key) => w.gens[key]?.title ?? key),
+            ].join(' · ')}
+              {r.radio_from?.map((name) => <div className="text-muted text-xs" key={name}>По треку «{name}»</div>)}
+            </div> },
             { label: 'Знак./нов.', cell: (r) => (r.familiar == null ? '—' : r.familiar ? 'знакомое' : 'новое') },
             { label: 'sim', cell: (r) => (r.sim == null ? '—' : fmtDec(r.sim)), align: 'right' },
-            { label: 'Итог', cell: (r) => outcomeLabel(r.outcome, r.early_skip_at) + (r.handed_count > 1 ? ` · выдан ${r.handed_count} раза` : '') },
+            { label: 'Итог', cell: (r) => outcomeLabel(r.outcome, r.early_skip_at) + (r.handed_count > 1 ? ` · в очереди ×${r.handed_count}` : '') },
           ]}
           empty="Волна ничего не записала о выданном (старая сессия)"
         />

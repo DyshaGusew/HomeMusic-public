@@ -10,7 +10,7 @@ after every action.
   place, the better the score) with the YouTube Music and Yandex radios of its first 3 tracks; a refill takes the
   radios of its next ones. The session's learning and the filters are the same.
 - Every `next` brings the events since the previous one and picks again: an early skip (< 30 s) or «Не нравится»
-  lowers the artist and what sounds like the track (the embedder's vectors); a ♥ or a track played to its end adds
+  lowers the artist and what sounds like the track (the embedder's vectors); a ♥ or a finish outside artist radio adds
   its YouTube Music radio to the pool (`session_radio`) and raises what sounds like it. An artist plays at most once
   in 8 tracks; the mode keeps the familiar share of a mix.
 - The tracks the client still has ahead (`queued`) are picked again with the rest: the answer replaces them.
@@ -70,19 +70,31 @@ SIGNALS_MAX = 10  # the session's latest likes / skips its sound centers are mad
 SKIP_ARTIST_PENALTY = 0.6  # per early skip of the artist in this session
 SOUND_WEIGHT = 1.0  # × (closeness to the session's likes − to its skips)
 QUEUED_BONUS = 0.3  # a track the client has queued already is not swapped for a hair better one
-SESSION_RADIO = "session_radio"
+SESSION_RADIO = "session_radio"  # legacy sessions
+FINISH_RADIO = "finish_radio"
+LIKE_RADIO = "like_radio"
+REPEAT_RADIO = "repeat_radio"
+REFILL_RADIO = "refill_radio"
+RADIOS = {SESSION_RADIO, FINISH_RADIO, LIKE_RADIO, REPEAT_RADIO, REFILL_RADIO}
+PROVIDERS = {**dict.fromkeys(RADIOS | {"ytm_radio"}, "youtube"),
+             **dict.fromkeys({"deezer_radio", "similar_artists", "new_releases"}, "deezer"),
+             "yandex_similar": "yandex", "yandex_wave": "yandex", "lastfm_similar": "lastfm"}
 ARTIST_SONGS = "artist_songs"
 ARTIST_SONGS_MAX = 60  # the seed artist's library songs put in the pool
 ARTIST_ALBUMS_MAX = 30  # ... read from this many of their albums
 CHART = "chart"  # a wave by a chart or genre (`app.charts`): its tracks, the higher the place the better
 CHART_SEEDS = 3  # chart tracks whose radios join the pool at the start (and as many more at every refill)
-SESSION_WEIGHTS = {"seed": 10.0, SESSION_RADIO: 1.2, ARTIST_SONGS: 1.2, CHART: 2.0}
-TITLES = {"seed": "С чего началась волна", SESSION_RADIO: "Похоже на понравившееся",
+SESSION_WEIGHTS = {"seed": 10.0, SESSION_RADIO: .7, LIKE_RADIO: 1.0, REPEAT_RADIO: .65,
+                   FINISH_RADIO: .4, REFILL_RADIO: .55, ARTIST_SONGS: 1.2, CHART: 2.0}
+TITLES = {"seed": "С чего началась волна", SESSION_RADIO: "YouTube Music · радио сессии",
+          FINISH_RADIO: "YouTube Music · после дослушивания",
+          LIKE_RADIO: "YouTube Music · после лайка", REPEAT_RADIO: "YouTube Music · повторное прослушивание",
+          REFILL_RADIO: "YouTube Music · пополнение очереди",
           ARTIST_SONGS: "Песни исполнителя", CHART: "Из чарта"}
 IDLE = timedelta(hours=24)  # a session not asked for this long is over
 KEEP = timedelta(days=7)  # ... and this long: its state is cleared to a summary (`CLEARED_KEYS`), the row stays
 CLEARED_KEYS = ("version", "taste_model", "gens", "started", "started_familiar", "started_liked", "skips",
-                "seeds_used", "downloads")
+                "seeds_used", "downloads", "radio_from")
 EMBED_NEW = 60  # new candidates without a vector whose previews go to the embedder per refill
 VECTORS_TOP = 80  # best candidates whose vectors are asked for the session's sound centers
 ASK_AGAIN_S = 60  # a vector the embedder did not have is asked again after this
@@ -179,6 +191,8 @@ class State:
     skips: dict[str, int] = field(default_factory=dict)  # artist key -> early skips in the session
     pos: list[str] = field(default_factory=list)  # vector keys of the session's likes and finished tracks
     neg: list[str] = field(default_factory=list)  # ... of its early skips and dislikes
+    radio_from: dict[str, list[str]] = field(default_factory=dict)  # refs at handout, for history
+    origins: dict[str, list[str]] = field(default_factory=dict)  # fingerprint -> radio seed refs
     radios: list[str] = field(default_factory=list)  # refs whose session radio was asked
     seeds_used: list[str] = field(default_factory=list)  # taste keys the refill took radios of
     continuation_seeds: set[str] = field(default_factory=set)  # offered tracks used to extend a depleted pool
@@ -197,7 +211,8 @@ class State:
                 "pool": [cand_json(c) for c in self.pool.values()], "out": [cand_json(c) for c in self.out.values()],
                 "played": [p.__dict__ for p in self.played], "heard": sorted(self.heard), "offered": self.offered,
                 "skips": self.skips,
-                "pos": self.pos, "neg": self.neg, "radios": self.radios, "seeds_used": self.seeds_used,
+                "pos": self.pos, "neg": self.neg, "radios": self.radios, "origins": self.origins,
+                "radio_from": self.radio_from, "seeds_used": self.seeds_used,
                 "continuation_seeds": sorted(self.continuation_seeds),
                 "started": self.started, "started_familiar": self.started_familiar,
                 "started_liked": self.started_liked, "downloads": self.downloads,
@@ -210,6 +225,7 @@ class State:
                  signals=dict(d.get("signals") or {}), positive_weights=dict(d.get("positive_weights") or {}),
                  space=d.get("space"), skips=dict(d.get("skips") or {}),
                  pos=list(d.get("pos") or []), neg=list(d.get("neg") or []),
+                 origins=dict(d.get("origins") or {}), radio_from=dict(d.get("radio_from") or {}),
                  radios=list(d.get("radios") or []), seeds_used=list(d.get("seeds_used") or []),
                  continuation_seeds=set(d.get("continuation_seeds") or []),
                  started=int(d.get("started") or 0), started_familiar=int(d.get("started_familiar") or 0),
@@ -403,13 +419,21 @@ async def absorb(rt: Runtime, results: list[build.GenResult]) -> int:
     assert p is not None
     st = rt.state
     for r in results:
+        # Keep the originating seed through asynchronous and late generator replies.
+        name, _, ref = r.name.partition("|")
+        if ref and name in RADIOS:
+            r.name = name
+            for track in r.tracks:
+                refs = st.origins.setdefault(fingerprint(track.artist, track.title), [])
+                if ref not in refs:
+                    refs.append(ref)
         g = st.gens.setdefault(r.name, {"tracks": 0, "seconds": 0.0})
         g["tracks"] += len(r.tracks)
         g["seconds"] = round(g["seconds"] + r.seconds, 2)
         if r.error:
             g["error"], g["off"] = r.error, r.off
     merged = build.merge(results)
-    by_fp = {fp_of(c): c for c in st.pool.values()}
+    by_fp = {fp_of(c): c for c in [*st.pool.values(), *st.out.values()]}
     known = st.known_fps()
     fresh: dict[str, build.Cand] = {}
     for c in merged.values():
@@ -523,10 +547,16 @@ def _refill(sid: str, rt: Runtime, *, depleted: bool = False) -> None:
         st = rt.state
         candidates = [c for c in [*st.out.values(), *st.pool.values()] if c.track.ref in st.offered
                       and not _disliked(c, profile) and not st.skips.get(c.artist)]
-        candidates.sort(key=lambda c: (c.artist != st.seed_artist, SESSION_RADIO in c.gens, -c.score))
+        candidates.sort(key=lambda c: (c.artist != st.seed_artist, bool(RADIOS.intersection(c.gens)), -c.score))
         offered = [c.track for c in candidates]
         offered.extend(CatalogTrack.model_validate(p.track) for p in reversed(st.played)
-                       if p.track and p.kind != "skip" and not st.skips.get(p.artist))
+                       if p.track and p.kind != "skip" and not st.skips.get(p.artist)
+                       and (not st.seed_artist or p.artist == st.seed_artist))
+        if st.seed_artist:
+            own = [t for t in offered if artist_key(t.artist) == st.seed_artist]
+            used_own = st.continuation_seeds | set(st.radios)
+            if any(t.ref not in used_own for t in own):
+                offered = own
         used = st.continuation_seeds | set(st.radios)
         for track in offered:
             if track.ref in used:
@@ -559,7 +589,8 @@ def _refill(sid: str, rt: Runtime, *, depleted: bool = False) -> None:
                 current = {k: all_gens[k] for k in ("ytm_radio", "lastfm_similar") if k in all_gens}
             results, radios = await asyncio.gather(
                 build.run_generators(current),
-                asyncio.gather(*(build.run_generators({SESSION_RADIO: lambda t=t: radio_of(t)}) for t in continuation)),
+                asyncio.gather(*(build.run_generators({f"{REFILL_RADIO}|{t.ref}": lambda t=t: radio_of(t)})
+                                  for t in continuation)),
             )
             async with rt.lock:
                 added = await absorb(rt, results + [r for result in radios for r in result])
@@ -647,7 +678,7 @@ def _session_weights(st: State, profile: V2Profile) -> None:
         by_id[eid] = key, data["artist"]
         if e.reverts_event_id:
             continue
-        if e.kind == "finish":
+        if e.kind == "finish" and not st.seed_artist:
             positives[key] = positives.get(key, 0) + 2
         elif e.kind == "skip" and e.position_s is not None:
             if e.position_s < EARLY_SKIP_S:
@@ -684,6 +715,16 @@ def _session_weights(st: State, profile: V2Profile) -> None:
     st.skips = skips
 
 
+def _radio_reason(rt: Runtime, x: Played, kind: str) -> str | None:
+    if kind == "like":
+        return LIKE_RADIO
+    if rt.state.seed_artist:
+        return None
+    known = rt.profile.find(ref=x.ref, nd_song_id=x.nd_song_id) if rt.profile else None
+    # The refreshed profile already includes the current finish.
+    return REPEAT_RADIO if known and known.finishes >= 2 else FINISH_RADIO
+
+
 async def _learn_v2(sid: str, rt: Runtime, events: list[PlayEvent]) -> None:
     st, liked = rt.state, []
     assert isinstance(rt.profile, V2Profile)
@@ -716,16 +757,17 @@ async def _learn_v2(sid: str, rt: Runtime, events: list[PlayEvent]) -> None:
                                   "length": (x.track or {}).get("duration_s"), "track": x.track,
                                   "familiar": x.familiar}
         if e.kind in ("finish", "like") and not e.reverts_event_id:
-            liked.append(x)
+            if reason := _radio_reason(rt, x, e.kind):
+                liked.append((x, reason))
             if e.kind == "finish":
                 await _download(sid, rt, x)
     _session_weights(st, rt.profile)
     radios = []
-    for x in liked:
+    for x, reason in sorted(liked, key=lambda pair: pair[1] != LIKE_RADIO):
         if x.ref not in st.radios and x.track:
             st.radios.append(x.ref)
             track = CatalogTrack.model_validate(x.track)
-            radios.append((SESSION_RADIO, lambda track=track: radio_of(track)))
+            radios.append((f"{reason}|{x.ref}", lambda track=track: radio_of(track)))
     await _gather(sid, rt, radios, lambda: False)
 
 
@@ -761,6 +803,46 @@ def _generated(c: build.Cand) -> bool:
     return any(_GENERATED.search(field) for field in (t.title, t.artist, t.album_title or ""))
 
 
+def _evidence(c: build.Cand, source_weights: dict[str, float]) -> float:
+    """Count independent services, even when several generators use one catalog."""
+    providers = {PROVIDERS[g] for g in c.gens if g in PROVIDERS}
+    bonus = .35 * max(0, len(providers) - 1)
+    # build.score already added every generator. Keep only the best vote per service.
+    for provider in providers:
+        votes = [source_weights.get(g, .5) / math.log2(rank + 2)
+                 for g, rank in c.gens.items() if PROVIDERS.get(g) == provider]
+        bonus -= sum(votes) - max(votes)
+    if "yandex_wave" in c.gens:
+        bonus += .3
+    if c.sim is not None:
+        bonus += .6 * c.sim
+    if not c.familiar and not c.liked and len(providers) == 1:
+        if c.sim is None:
+            bonus -= .15
+        if providers == {"youtube"} or providers == {"deezer"}:
+            bonus -= .18
+    return bonus
+
+
+def _radio_origins(st: State, c: build.Cand) -> set[str]:
+    if not RADIOS.intersection(c.gens) or c.liked or c.familiar:
+        return set()
+    if any(PROVIDERS.get(g) not in (None, "youtube") for g in c.gens):
+        return set()
+    return set(st.origins.get(fp_of(c), ["legacy"]))
+
+
+def _recent_radios(st: State) -> tuple[list[set[str]], set[str]]:
+    recent = []
+    skipped = Counter()
+    for x in st.played[-8:]:
+        origins = set(st.radio_from.get(x.ref, []))
+        recent.append(origins)
+        if x.kind == "skip" and x.position_s is not None and x.position_s < EARLY_SKIP_S:
+            skipped.update(origins)
+    return recent, {key for key, n in skipped.items() if n >= 2}
+
+
 def pick(st: State, p: Profile, mode: str, vectors: dict[str, list[float]], n: int = BATCH,
          queued: set[str] = frozenset(), first: build.Cand | None = None,
          values: dict[str, float] | None = None, repeat_limit: set[str] = frozenset()) -> list[build.Cand]:
@@ -770,6 +852,19 @@ def pick(st: State, p: Profile, mode: str, vectors: dict[str, list[float]], n: i
     row). «Не нравится» set since the candidate came in drops it. `queued` — refs the client has ahead already.
     `values` gets the `value` of every candidate ranked, by ref (the analytics of `wave_items`)."""
     pos = _weighted_center(st.positive_weights, vectors) if st.taste_model == "v2" else _center(st.pos, vectors)
+    personal = not (st.seed_key or st.seed_artist or st.chart)
+    if personal and pos and st.pos and st.played:
+        # Keep the history weights intact. A single finish should only nudge this queue,
+        # even though normalizing a one-track center would give it unit length.
+        influence = {}
+        for key in st.pos:
+            if key not in vectors:
+                continue
+            t = p.tracks.get(key)
+            influence[key] = 1.0 if t and t.liked else .75 if t and t.finishes >= 2 else .3
+        center = _weighted_center(influence, vectors)
+        if center:
+            pos = [v * min(1., sum(influence.values())) for v in center]
     neg = None if st.taste_model == "v2" else _center(st.neg, vectors)
     blocked = set(repeat_limit)
     for x in st.played:
@@ -789,6 +884,18 @@ def pick(st: State, p: Profile, mode: str, vectors: dict[str, list[float]], n: i
     pool = [c for c in candidates if c is not first and eligible(c)
             and (c.liked or c.familiar or (counts[c.artist] < 3 and (c.artist, fp_of(c)) not in marked))]
     vals = {id(c): value(c, st, vectors, pos, neg, c.track.ref in queued) for c in pool}
+    recent_radios, muted = _recent_radios(st)
+    origins = {id(c): _radio_origins(st, c) for c in pool}
+    if personal:
+        source_weights = weights() if any(len(c.gens) > 1 for c in pool) else {}
+        for c in pool:
+            vals[id(c)] += _evidence(c, source_weights)
+            if origins[id(c)] & muted:
+                vals[id(c)] -= 1.5
+        fast_skips = Counter(x.artist for x in st.played[-4:]
+                             if x.kind == "skip" and x.position_s is not None and x.position_s < 5)
+        for c in pool:
+            vals[id(c)] -= .4 * fast_skips[c.artist]
     if values is not None:
         values.update((c.track.ref, vals[id(c)]) for c in pool)
     ranked = sorted(pool, key=lambda c: -vals[id(c)])
@@ -806,6 +913,10 @@ def pick(st: State, p: Profile, mode: str, vectors: dict[str, list[float]], n: i
         want_fam = fam + 1 <= share * (total + 1) + 0.5
         want_liked = bool(liked_share) and liked_n + 1 <= liked_share * (total + 1) + 0.5
         ok = [c for c in ranked if c.artist not in (seed_gap if c.artist == st.seed_artist else gap)]
+        if personal:
+            # One unconfirmed suggestion per radio in five slots, relaxing only if necessary.
+            avoid = muted.union(*recent_radios[-4:])
+            ok = [c for c in ok if not origins[id(c)] & avoid] or ok
         best = None
         if want_liked:
             liked_ok = [c for c in ok if c.liked and c.familiar == want_fam] or [c for c in ok if c.liked]
@@ -822,6 +933,7 @@ def pick(st: State, p: Profile, mode: str, vectors: dict[str, list[float]], n: i
         if best is None:
             break
         ranked.remove(best)
+        recent_radios.append(origins[id(best)])
         out.append(best)
         fp = fp_of(best)
         ranked = [c for c in ranked if fp_of(c) != fp]
@@ -940,7 +1052,7 @@ async def learn(sid: str, rt: Runtime, events: list[PlayEvent]) -> None:
         await _learn_v2(sid, rt, events)
         return
     st = rt.state
-    liked: list[Played] = []
+    liked: list[tuple[Played, str]] = []
     for e in events:
         if e.event_id and e.event_id in st.seen:
             continue
@@ -962,19 +1074,21 @@ async def learn(sid: str, rt: Runtime, events: list[PlayEvent]) -> None:
             if x.key in st.pos:
                 st.pos.remove(x.key)
         elif e.kind in ("finish", "like"):
-            _signal(st.pos, x.key)
-            if x.key in st.neg:
-                st.neg.remove(x.key)
-            liked.append(x)
+            if e.kind == "like" or not st.seed_artist:
+                _signal(st.pos, x.key)
+                if x.key in st.neg:
+                    st.neg.remove(x.key)
+            if reason := _radio_reason(rt, x, e.kind):
+                liked.append((x, reason))
             if e.kind == "finish":
                 await _download(sid, rt, x)
     radios: list[tuple[str, build.Gen]] = []
-    for x in liked:
+    for x, reason in sorted(liked, key=lambda pair: pair[1] != LIKE_RADIO):
         if x.ref in st.radios or not x.track:
             continue
         st.radios.append(x.ref)
         t = CatalogTrack.model_validate(x.track)
-        radios.append((SESSION_RADIO, lambda t=t: radio_of(t)))
+        radios.append((f"{reason}|{x.ref}", lambda t=t: radio_of(t)))
     await _gather(sid, rt, radios, lambda: False)
 
 
@@ -1393,6 +1507,8 @@ async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand |
         st.pool.pop(c.track.ref, None)
         st.out[c.track.ref] = c
         st.offered[c.track.ref] = fp_of(c)
+        if RADIOS.intersection(c.gens) and (refs := st.origins.get(fp_of(c))):
+            st.radio_from[c.track.ref] = sorted(set(refs) - {c.track.ref})
     await _save(sid, rt)
     try:  # its own transaction after the state's: a failure here never costs the wave its answer or its state
         async with session_scope() as s:

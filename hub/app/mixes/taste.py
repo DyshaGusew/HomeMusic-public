@@ -81,6 +81,7 @@ class TasteTrack:
     heard30: bool = False
     album_liked: bool = False
     positive_age: float | None = None
+    finishes: int = 0
 
     @property
     def familiar(self) -> bool:
@@ -238,6 +239,7 @@ async def build_profile(s: AsyncSession, user: User, now: datetime | None = None
         if e.kind in ("start", "skip", "finish"):
             t.last_played = max(t.last_played or e.ts, e.ts)
         if e.kind == "finish":
+            t.finishes += 1
             t.score += W_FINISH * d
         elif e.kind == "skip" and e.position_s is not None and e.position_s < EARLY_SKIP_S:
             t.score += W_SKIP * d
