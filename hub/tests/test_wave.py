@@ -896,3 +896,89 @@ async def test_launch_fields_of_the_wave_events_are_stored(env, monkeypatch) -> 
     async with session_scope() as s:
         row = (await s.execute(select(PlayEvent).where(PlayEvent.event_id == e["event_id"]))).scalar_one()
     assert (row.context, row.launch_id, row.launch_origin) == (f"wave:{sid}", f"wave:{sid}", "wave")
+
+
+def test_wave_filters_explicit_generated_music_but_keeps_user_choices():
+    generated, liked, normal = cand(1), cand(2, liked=True), cand(3)
+    generated.track.title = "Весна (AI Cover)"
+    liked.track.album_title = "Suno AI"
+    normal.track.title = "AI"
+    st = state(generated, liked, normal)
+    assert {c.track.ref for c in wave.pick(st, profile(), "normal", {})} == {"dz:2", "dz:3"}
+    assert wave.pick(st, profile(), "normal", {}, first=generated)[0] is generated
+
+
+async def test_wave_prefers_slow_top_match_over_fast_substitutes(env, monkeypatch):
+    import asyncio
+
+    from app import listen
+
+    await history(env["admin"])
+    fake_sources(monkeypatch, [tr(6000 + i) for i in range(30)])
+    probes = []
+
+    async def prepare(ref):
+        probes.append(ref)
+        if len(probes) == 1:
+            await asyncio.sleep(.05)
+        return True
+
+    monkeypatch.setattr(listen, "prepare_wave_file", prepare)
+    response = await env["client"].post("/api/wave/start", json={"client": "pwa"})
+    assert len(probes) > 5
+    assert [t["ref"] for t in response.json()["tracks"]] == probes[:5]
+
+
+def test_wave_suppresses_bulk_generated_artist_but_keeps_favorites():
+    tracks = [cand(i, "Studio", liked=i == 5) for i in range(1, 6)]
+    for c in tracks[:3]:
+        c.track.title += " (AI Generated)"
+    assert wave.pick(state(*tracks), profile(), "normal", {}) == [tracks[-1]]
+
+
+def test_catalog_track_linked_to_library_uses_file_only():
+    c = cand(1)
+    assert c.needs_preview_source
+    c.nd_song_id = "song"
+    assert not c.needs_preview_source
+
+
+async def test_catchup_priorities(env):
+    from app.mixes.catchup import export
+    from tests.test_mixes import add_event
+
+    await history(env["admin"])
+    await add_event(env["admin"], "like", nd="nd1", at=datetime.now(UTC).replace(tzinfo=None))
+    data = await export()
+    assert "nd:nd1" in data["liked"]
+    assert data["plays"]["nd:nd2"] == 1
+    assert "nd:nd1" in {item["key"] for item in data["files"]}
+
+
+async def test_browser_refills_ten_after_rapid_skips(env, monkeypatch):
+    await history(env["admin"])
+    fake_sources(monkeypatch, [tr(8000 + i) for i in range(90)])
+    client = env["client"]
+    w = (await client.post("/api/wave/start", json={"client": "pwa"})).json()
+    endpoint = f"/api/wave/{w['session_id']}/next"
+    visited = set()
+    for _ in range(4):
+        refs = [t["ref"] for t in w["tracks"]]
+        visited.update(refs)
+        w = (await client.post(endpoint, json={"visited": refs})).json()
+        assert len(w["tracks"]) == 10
+        assert visited.isdisjoint(t["ref"] for t in w["tracks"])
+
+
+def test_track_radio_prefers_seed_sound_after_reload():
+    st = wave.State.load(state(cand(1), cand(2)).dump())
+    st.seed_key = "nd:original"
+    st = wave.State.load(st.dump())
+    vectors = {"nd:original": [1., 0.], "dz:1": [0., 1.], "dz:2": [1., 0.]}
+    assert wave.pick(st, profile(), "normal", vectors)[0].track.ref == "dz:2"
+
+
+def test_artist_radio_prefers_selected_artist():
+    st = state(cand(1), cand(2, "Кино"))
+    st.seed_artist = artist_key("Кино")
+    assert wave.pick(st, profile(), "normal", {})[0].track.ref == "dz:2"

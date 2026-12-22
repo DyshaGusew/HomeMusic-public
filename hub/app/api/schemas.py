@@ -1058,7 +1058,7 @@ class WaveOut(BaseModel):
     title: str  # «Моя волна», «Волна по треку «…»», «Волна: <артист>»
     mode: MixMode
     seed: dict[str, Any] | None = None  # {ref, artist, title} or {artist_ref, artist, nd_artist_id?}
-    tracks: list[WaveTrackOut] = []  # the next ones (up to 5): they replace the client's `queued`
+    tracks: list[WaveTrackOut] = []  # the next ones (up to 10 for browser refills): they replace the client's `queued`
     pending: bool = False  # sources still answer: the pool grows (an empty `tracks` — ask again in a few seconds)
     recorded: PlayEventsOut | None = None  # what became of `played` (next only)
 

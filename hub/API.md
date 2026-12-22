@@ -285,13 +285,13 @@ the taste by sound (`null` without the embedder). `ready` — songs in the libra
 Events of songs played from a mix: `context` `mix:<id>`.
 
 ## «Моя волна» (MIXES.md 7)
-An endless stream for the user's taste: the Hub hands out 5 tracks at a time and picks again after every action.
+An endless stream for the user's taste: the Hub starts with up to 5 tracks, returns up to 10 on browser refills (5 for other clients) and picks again after every action.
 | Method | Path | Body → Response |
 |---|---|---|
 | POST | `/api/wave/start` | `WaveStartIn` `{seed?: {ref? \| nd_song_id? \| artist_ref? \| nd_artist_id?}, mode?: normal\|favorites\|discover, origin?, client?, restart_of?}` → `WaveOut`. No `seed` — the user's own wave from the taste profile (no history and no picked artists → `409`); `seed.ref` (`dz:…` or `nd:<song>`) / `seed.nd_song_id` — «Волна по треку»: that track is `tracks[0]`; `seed.artist_ref` (`dz:…`) — a wave by the artist; `seed.nd_artist_id` — a wave by a Navidrome artist (the app's «Радиостанции»): the artist's library songs (generator `artist_songs`) with the radios of its Deezer artist (found by a song's catalog record or the exact name; none — the radios of its songs). The artist of a wave by an artist plays at most once in 3 tracks. Unknown seed → `404`, none of them → `422`. `mode` — the familiar share as a mix's (default: the user's mix mode). May take up to ~10 s (the sources are asked; the profile is made) |
 | POST | `/api/wave/{session_id}/next` | `WaveNextIn` `{played: PlayEventIn[] (≤ 500), queued: [ref] (≤ 50), visited?: [ref] (≤ 500)}` → `WaveOut` with `recorded` (`PlayEventsOut` of `played`). `visited` reports tracks selected by the playhead, including skips before audio began. Unknown session, another user's, or not asked for 24 h → `404` «Волна закончилась» (start a new one) |
 
-`origin`, `client`, `restart_of` — optional, analytics only (INSIGHTS.md 6.3; the wave never reads them; clients send
+`origin`, `client`, `restart_of` — optional (INSIGHTS.md 6.3; client=pwa enables browser buffering; clients send
 them when `/healthz` has `wave_origin_v1`): `origin` ≤ 32, `^[a-z][a-z0-9_]*$` (else `422`; an unknown code is stored
 as sent), `client` 1…32 (`pwa`, `pwa-app` — the PWA inside the app, `app/<versionName>`), `restart_of` ≤ 32 — the
 session the app makes again after a `404`. The Hub keeps them with the session, with the body as it came

@@ -24,6 +24,14 @@ CREATE TABLE IF NOT EXISTS items (
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS catchup (
+    key TEXT PRIMARY KEY, expires REAL NOT NULL, liked INTEGER DEFAULT 0, plays INTEGER DEFAULT 0
+);
+CREATE TRIGGER IF NOT EXISTS catchup_finished AFTER UPDATE OF status ON items
+WHEN NEW.status IN ('done','error')
+BEGIN
+    DELETE FROM catchup WHERE key=NEW.key;
+END;
 CREATE INDEX IF NOT EXISTS items_queue ON items (status, not_before, created_at);
 """
 
@@ -98,12 +106,14 @@ class Store:
                 self.version += 1
         return queued, known
 
-    def claim(self, n: int) -> list[Item]:
-        """Up to n items that are due, oldest first, marked running."""
+    def claim(self, n: int, *, scheduled: bool = True) -> list[Item]:
+        """Outside scheduled hours only the fixed catch-up batch is eligible."""
         with self._lock:
             rows = self._db.execute(
-                "SELECT key FROM items WHERE status='queued' AND not_before<=? ORDER BY created_at LIMIT ?",
-                (self.now(), n),
+                """SELECT i.key FROM items i LEFT JOIN catchup c ON c.key=i.key AND c.expires>?
+                   WHERE i.status='queued' AND i.not_before<=? AND (? OR c.key IS NOT NULL)
+                   ORDER BY c.liked DESC,c.plays DESC,i.created_at LIMIT ?""",
+                (self.now(), self.now(), scheduled, n),
             ).fetchall()
             keys = [r[0] for r in rows]
             if keys:
@@ -180,6 +190,13 @@ class Store:
         for status, n in self._db.execute("SELECT status, count(*) FROM items GROUP BY status"):
             counts[status] = n
         return counts
+
+    def catchup_due(self) -> bool:
+        return bool(self._db.execute(
+            """SELECT 1 FROM catchup c JOIN items i USING(key)
+               WHERE c.expires>? AND i.status='queued' AND i.not_before<=? LIMIT 1""",
+            (self.now(), self.now()),
+        ).fetchone())
 
     def pending(self) -> int:
         """Queued items due now (the worker's 'is there work' check)."""

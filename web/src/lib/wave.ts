@@ -7,7 +7,7 @@ import { canPlayAll, canPlayWave, playWave } from './player';
 import { onPlayEvent } from './plays';
 import { toastError } from './ui';
 
-/** «Моя волна» (MIXES.md 7): an endless stream the Hub picks for the user, 5 tracks at a time
+/** «Моя волна» (MIXES.md 7): an endless stream the Hub picks for the user, up to 5 at startup, 10 on browser refills
  * (`POST /api/wave/start`, then `POST /api/wave/{id}/next`).
  *
  * In a browser (and app versions whose player doesn't play catalog tracks) the page's own mini player plays it
@@ -42,7 +42,7 @@ interface Session {
   busy: boolean;
   again: boolean;
   retry?: ReturnType<typeof setTimeout>;
-  exhausted?: boolean;
+  emptyReplies?: number;
 }
 
 let session: Session | null = null;
@@ -187,7 +187,7 @@ subscribeListen(() => {
   if (st.context !== s.context || !st.track) return end();
   const moved = visit(s, st.track);
   if (moved) persistWave();
-  if (moved || (st.phase === 'ended' && !s.busy && !s.retry && !s.exhausted)) {
+  if (moved || (st.phase === 'ended' && !s.busy && !s.retry)) {
     queueMicrotask(() => { if (session === s) void ask(); });
   }
 });
@@ -259,6 +259,10 @@ async function ask() {
     // A response for an earlier playhead must not replace the live queue.
     const live = getListenState();
     if (live.index !== st.index || live.track?.ref !== st.track?.ref) {
+      // Preserve the live order, but salvage unseen tracks during a skip burst.
+      const ahead = live.queue.slice(live.index + 1);
+      const merged = newTracks(s, [...ahead, ...w.tracks.map(listenTrack)]).slice(0, 10);
+      if (merged.length > ahead.length) replaceUpcoming(merged);
       s.again = true;
       return;
     }
@@ -267,9 +271,10 @@ async function ask() {
     const current = getListenState();
     const first = next.findIndex((t) => t.ref === current.queue[current.index + 1]?.ref);
     if (first > 0) next.unshift(...next.splice(first, 1));
-    s.exhausted = !next.length && !w.pending;
-    if (next.length || !w.pending) replaceUpcoming(next);
-    if (w.pending && next.length < 2 && !s.again) retry(s);
+    if (next.length) replaceUpcoming(next);
+    const remaining = next.length || current.queue.length - current.index - 1;
+    s.emptyReplies = remaining < 4 ? (s.emptyReplies ?? 0) + 1 : 0;
+    if (remaining < 4 && !s.again) retry(s, Math.min(30000, 1000 * 2 ** Math.min(5, s.emptyReplies - 1)));
   } catch (e) {
     if (session === s && e instanceof ApiError && e.status === 404) {
       end(); // the session is over (a day without it): the queue plays out
@@ -288,11 +293,11 @@ async function ask() {
   }
 }
 
-function retry(s: Session) {
+function retry(s: Session, delay = RETRY_MS) {
   s.retry = setTimeout(() => {
     s.retry = undefined;
     if (session === s) void ask();
-  }, RETRY_MS);
+  }, delay);
 }
 
 window.addEventListener('online', () => { if (session?.retry) void ask(); });

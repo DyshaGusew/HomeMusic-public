@@ -3,6 +3,7 @@ while the current one is on the GPU."""
 
 import asyncio
 import logging
+import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -101,13 +102,37 @@ class Worker:
         self.stats = Stats()
         self._sem = asyncio.Semaphore(settings.downloads)
 
+    async def _load_audio(self, it: Item) -> np.ndarray:
+        async def load(source: str) -> np.ndarray:
+            return await audio.load(
+                self.client, it.kind, source, music_root=self.s.music_root, sr=self.sr,
+                clip_s=self.s.clip_s, max_bytes=self.s.max_download_mb * 2**20,
+            )
+
+        try:
+            return await load(it.source)
+        except audio.AudioError as exc:
+            # Signed Deezer previews often expire before the overnight CPU job starts.
+            if (it.kind != "url" or str(exc) != "HTTP 403" or not re.fullmatch(r"dz:[0-9]+", it.key)
+                    or not httpx.URL(it.source).host.endswith(".dzcdn.net")):
+                raise
+            try:
+                response = await self.client.get(f"https://api.deezer.com/track/{it.key[3:]}")
+                response.raise_for_status()
+                preview = response.json().get("preview")
+            except httpx.HTTPError as error:
+                raise audio.AudioError("preview refresh failed", retry=True) from error
+            if not preview or preview == it.source:
+                raise
+            url = httpx.URL(preview)
+            if url.scheme != "https" or not url.host.endswith(".dzcdn.net"):
+                raise
+            return await load(preview)
+
     async def _prepare_one(self, it: Item) -> np.ndarray | None:
         async with self._sem:
             try:
-                return await audio.load(
-                    self.client, it.kind, it.source, music_root=self.s.music_root, sr=self.sr,
-                    clip_s=self.s.clip_s, max_bytes=self.s.max_download_mb * 2**20,
-                )
+                return await self._load_audio(it)
             except audio.AudioError as e:
                 self._fail(it.key, str(e), retry=e.retry)
             except Exception as e:  # a bad file must not stop the queue
@@ -169,7 +194,7 @@ class Worker:
         while True:
             try:
                 if pending is None:
-                    if not self.s.analysis_allowed():
+                    if not self.s.analysis_allowed() and not self.store.catchup_due():
                         if self.engine.model:
                             await self.engine.unload()
                         await asyncio.sleep(self.s.poll_s)
@@ -177,14 +202,14 @@ class Worker:
                     if not self.store.pending():
                         await self._idle()
                         continue
-                    if not await self._load_or_wait() or not self.s.analysis_allowed():
+                    if not await self._load_or_wait():
                         continue
-                    items = self.store.claim(self.s.batch)
+                    items = self.store.claim(self.s.batch, scheduled=self.s.analysis_allowed())
                     if not items:
                         continue
                     pending = asyncio.create_task(self.prepare(items))
                 prepared = await pending
-                nxt = self.store.claim(self.s.batch) if self.s.analysis_allowed() else []
+                nxt = self.store.claim(self.s.batch, scheduled=self.s.analysis_allowed())
                 pending = asyncio.create_task(self.prepare(nxt)) if nxt else None
                 await self.embed(prepared)
             except asyncio.CancelledError:

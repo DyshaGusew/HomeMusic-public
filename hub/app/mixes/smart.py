@@ -293,7 +293,7 @@ async def _sound(rt: SmartRuntime) -> None:
             for k in keys:
                 rt.asked[f"p:{k}"] = now
             by_key = {c.key: c for c in cands}
-            todo = sorted((by_key[k] for k in sim.missing if k in by_key and by_key[k].track.source == "dz"
+            todo = sorted((by_key[k] for k in sim.missing if k in by_key and by_key[k].needs_preview_source
                            and f"e:{k}" not in rt.asked), key=lambda c: -c.score)[:wave.EMBED_NEW]
             urls = await asyncio.gather(*(build._preview(c.track) for c in todo))
             items = [{"key": c.key, "url": u} for c, u in zip(todo, urls, strict=True) if u]

@@ -7,7 +7,7 @@ services:
     build:
       args:
         CPU_ONLY: "1"
-    cpus: 2.0
+    cpus: ${HM_ANALYSIS_CPUS:-2.0}
     mem_limit: 9g
     memswap_limit: 10g
     environment:

@@ -217,3 +217,14 @@ async def test_redirects_are_followed(client):
         await drain(client)
         assert target.called
     assert "decode failed" in (await status(client, "r"))["error"]
+
+
+async def test_night_job_refreshes_expired_deezer_preview(client, previews, tones):
+    old = "https://cdnt-preview.dzcdn.net/old.mp3"
+    new = "https://cdnt-preview.dzcdn.net/new.mp3"
+    previews.get(old).respond(403)
+    previews.get("https://api.deezer.com/track/450").respond(200, json={"preview": new})
+    previews.get(new).respond(200, content=tones["a450"])
+    await embed(client, {"key": "dz:450", "url": old})
+    await drain(client)
+    assert (await status(client, "dz:450"))["has_vector"]

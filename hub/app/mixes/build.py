@@ -87,6 +87,11 @@ class Cand:
         return embedder.song_key(self.nd_song_id) if self.nd_song_id else self.track.ref
 
     @property
+    def needs_preview_source(self) -> bool:
+        # Never put a catalog sample under a library file's vector key.
+        return not self.nd_song_id and self.track.source == "dz"
+
+    @property
     def artist(self) -> str:
         return artist_key(self.track.artist)
 
@@ -528,7 +533,7 @@ async def sound(p: Profile, cands: list[Cand], stats: dict[str, Any]) -> dict[st
             keys = [c.key for c in cands]
             sim = await e.similarity(keys, profile)
             need = [k for k in profile if k in sim.missing and not k.startswith("nd:")]
-            todo = [c for c in cands if c.key in sim.missing and c.track.source == "dz"]
+            todo = [c for c in cands if c.key in sim.missing and c.needs_preview_source]
             by_key = {t.key: t for t in p.tracks.values()}
             urls = await asyncio.gather(*(_preview(c.track) for c in todo),
                                         *(_preview(by_key[k].track) if by_key[k].track else _none() for k in need))
@@ -563,7 +568,7 @@ async def _sound_v2(p: V2Profile, cands: list[Cand], stats: dict[str, Any]) -> d
         except embedder.EmbedderDown:
             pass
     vectors = await geometry_scores(p, cands)
-    todo = [c for c in cands if c.sim is None and c.track.source == "dz"]
+    todo = [c for c in cands if c.sim is None and c.needs_preview_source]
     urls = await asyncio.gather(*(_preview(c.track) for c in todo)) if p.geometry else []
     items = [{"key": c.key, "url": url} for c, url in zip(todo, urls, strict=False) if url]
     if items:
