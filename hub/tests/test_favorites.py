@@ -196,8 +196,8 @@ async def test_incomplete_snapshot_does_not_remove_state(ledger):
 async def test_v1_profile_counts_one_server_and_legacy_like_and_neutral_unlike(ledger):
     from app.db import session_scope
     from app.mixes.taste import build_profile
-    from app.plays import record_events
     from app.models import utcnow
+    from app.plays import record_events
 
     user, _ = ledger
     async with session_scope() as s:
@@ -256,7 +256,7 @@ async def test_pending_unlike_preserves_explicit_download_and_survives_stale_job
         await s.flush()
         items = [DownloadItem(user_id=u.id, batch_id=b.id, status=stage,
             query_json={"query": {}, "meta": {"track_ref": "dz:pending"}, "star": True, "requested": True})
-            for u, b in zip((user, other), batches)]
+            for u, b in zip((user, other), batches, strict=True)]
         s.add_all(items)
         await s.flush()
         for item in items:
@@ -329,7 +329,7 @@ def test_retracting_compensation_restores_original_date_and_ignores_legacy_dupli
             event("legacy", "like", NOW + timedelta(seconds=1), typ=typ),
             event("c", "unlike", NOW + timedelta(seconds=2), typ=typ, reverts="a"),
             event("r", "like", NOW + timedelta(seconds=3), typ=typ, reverts="c")]
-    state = next(iter(fold(list(reversed(rows)) if reverse else rows + [rows[-1]]).values()))
+    state = next(iter(fold(list(reversed(rows)) if reverse else [*rows, rows[-1]]).values()))
     assert state.liked and state.since == NOW and state.event.event_id == "a"
 
 
@@ -422,3 +422,45 @@ async def test_compensation_before_original_requeues_neutral_mirror(ledger):
         nd = AsyncMock()
         await reconcile(s, user, {"song": [{"id": "s"}]}, nd=nd)
         nd.unstar.assert_awaited_once_with(song_ids=["s"])
+
+
+async def test_repeated_sync_reads_directory_once_per_phase_and_skips_unchanged_rows(ledger):
+    from sqlalchemy import event as sql_event
+
+    from app.db import engine, session_scope
+
+    user, _ = ledger
+    body = {"song": [{"id": str(i), "title": f"song {i}"} for i in range(50)]}
+    async with session_scope() as s:
+        assert await reconcile(s, user, body, now=NOW) == 50
+    queries = []
+
+    def capture(conn, cursor, statement, params, context, many):
+        if "favorite_subjects" in statement.lower():
+            queries.append(statement)
+
+    sql_event.listen(engine().sync_engine, "before_cursor_execute", capture)
+    try:
+        async with session_scope() as s:
+            assert await reconcile(s, user, body, now=NOW) == 0
+    finally:
+        sql_event.remove(engine().sync_engine, "before_cursor_execute", capture)
+    assert len(queries) <= 3
+    assert all(q.startswith("SELECT") for q in queries)
+
+
+async def test_mirror_retry_has_no_write_lock(ledger):
+    from app.db import session_scope, task_holds_write
+
+    user, _ = ledger
+    async with session_scope() as s:
+        await record(s, user.id, FavoriteTarget(nd_song_id="s"), True, ts=NOW, mirror_pending=True)
+
+    async def star(**kwargs):
+        assert not task_holds_write()
+
+    nd = AsyncMock()
+    nd.star.side_effect = star
+    async with session_scope() as s:
+        await reconcile(s, user, {"song": [{"id": "new"}]}, now=NOW, nd=nd)
+    nd.star.assert_awaited_once()

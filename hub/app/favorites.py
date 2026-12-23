@@ -258,12 +258,27 @@ async def snapshot(s: AsyncSession, user_id: int, now: datetime | None = None):
     return await asyncio.to_thread(fold, events, subjects, now)
 
 
-async def remember(s: AsyncSession, target: FavoriteTarget, *, extra_aliases: Iterable[str] = ()) -> FavoriteSubject:
+SubjectMap = dict[tuple[str, str], list[FavoriteSubject]]
+
+
+def _subject_map(subjects: Iterable[FavoriteSubject]) -> SubjectMap:
+    index: SubjectMap = {}
+    for row in subjects:
+        for alias in row.aliases or []:
+            index.setdefault((row.target_type, alias), []).append(row)
+    return index
+
+
+async def remember(s: AsyncSession, target: FavoriteTarget, *, extra_aliases: Iterable[str] = (),
+                   directory: SubjectMap | None = None) -> FavoriteSubject:
     typ = target.target_type
     keys = aliases(target) | set(extra_aliases)
-    # Usually one indexed hit; JSON aliases also retain replaced ND song ids.
-    subjects = list((await s.execute(select(FavoriteSubject).where(FavoriteSubject.target_type == typ))).scalars())
-    matches = [x for x in subjects if keys.intersection(x.aliases or [])]
+    # JSON aliases also retain replaced ND song ids. Reuse one index for a full snapshot.
+    if directory is None:
+        subjects = (await s.scalars(select(FavoriteSubject).where(FavoriteSubject.target_type == typ))).all()
+        matches = [x for x in subjects if keys.intersection(x.aliases or [])]
+    else:
+        matches = sorted({x for key in keys for x in directory.get((typ, key), ())}, key=lambda x: x.id or 0)
     data: dict[str, Any] = {}
     for x in matches:
         keys.update(x.aliases or [])
@@ -271,9 +286,15 @@ async def remember(s: AsyncSession, target: FavoriteTarget, *, extra_aliases: It
     data = subject_data({**data, **(target.target_data or {})})
     if matches:
         row = matches[0]
+        if (len(matches) == 1 and not target.ref and not extra_aliases and row.nd_id
+                and row.aliases == sorted(keys) and row.data == data):
+            return row
         for other in matches[1:]:
             row.ref, row.nd_id = row.ref or other.ref, row.nd_id or other.nd_id
-            await s.delete(other)
+            if other in s.new:
+                s.expunge(other)
+            else:
+                await s.delete(other)
     else:
         row = FavoriteSubject(target_type=typ, canonical_key=min(keys), aliases=[], data={})
         s.add(row)
@@ -285,20 +306,25 @@ async def remember(s: AsyncSession, target: FavoriteTarget, *, extra_aliases: It
         if not row.nd_id or target.ref or extra_aliases:
             row.nd_id = nd_id
     row.aliases, row.data, row.enriched_at = sorted(keys), data, utcnow()
-    await s.flush()
+    if directory is not None:
+        for alias in keys:
+            directory[typ, alias] = [row]
+    else:
+        await s.flush()
     return row
 
 
 async def record(s: AsyncSession, user_id: int, target: FavoriteTarget, liked: bool, *,
                  operation: str | None = None, ts: datetime | None = None, client: str = "hub",
                  context: str | None = None, reverts_event_id: str | None = None,
-                 mirror_pending: bool = False, normalize: bool = True, event_id: str | None = None) -> PlayEvent:
+                 mirror_pending: bool = False, normalize: bool = True, event_id: str | None = None,
+                 directory: SubjectMap | None = None) -> PlayEvent:
     from app.plays import Ids, event_time
 
     target = target.model_copy()
     if target.target_type == "track":
         target.ref, target.nd_song_id = await Ids(s).complete(target.ref, target.nd_song_id)
-    row = await remember(s, target)
+    row = await remember(s, target, directory=directory)
     eid = event_id or decision_id(operation or uuid.uuid4().hex, target.target_type, row.canonical_key)
     now = utcnow()
     await s.execute(insert(PlayEvent).values(
@@ -451,12 +477,14 @@ async def reconcile(s: AsyncSession, user: User, body: dict, *, now: datetime | 
     # Old imports did not persist verified ND album/artist ids. Unknown objects of such
     # a type are quarantined until verified enrichment or a real own decision, never guessed.
     subjects = list((await s.execute(select(FavoriteSubject))).scalars())
+    directory = _subject_map(subjects)
     index = AliasIndex([x.event for x in before.values()], subjects)
-    verified_refs = {(x.target_type, f"ref:{x.ref}") for x in subjects if x.ref and x.nd_id}
+    verified_refs = {index.root((x.target_type, f"ref:{x.ref}")) for x in subjects if x.ref and x.nd_id}
     legacy_types = {typ for typ, key in provenance if typ != "track" and key.startswith("ref:") and
-                    not any(index.root((typ, key)) == index.root(verified) for verified in verified_refs)}
+                    index.root((typ, key)) not in verified_refs}
     imported = {index.root(k) for k in provenance}
     have: dict[tuple[str, str], FavoriteTarget] = {}
+    targets = []
     dates = {}
     for typ, list_name in ND_LISTS.items():
         for obj in body.get(list_name, []):
@@ -466,15 +494,22 @@ async def reconcile(s: AsyncSession, user: User, body: dict, *, now: datetime | 
                                     target_data={k: obj[k] for k in ("name", "artist", "title", "duration") if k in obj})
             key = index.key(target)
             have[key], dates[key] = target, parse_time(obj.get("starred"))
-            await remember(s, target)
+            targets.append(target)
+    # Retry external writes before the first database write. Never wait for ND under SQLite's writer lock.
+    if nd is not None:
+        for state in before.values():
+            if state.event.mirror_pending and state.nd_id:
+                await (nd.star if state.liked else nd.unstar)(**{
+                    "song_ids" if state.target_type == "track" else state.target_type + "_ids": [state.nd_id]})
+    for target in targets:
+        await remember(s, target, directory=directory)
+    await s.flush()
     changed = 0
     for key in sorted(before.keys() | have.keys()):
         state, target = before.get(key), have.get(key)
         if state and state.event.mirror_pending:
             # A failed own delivery is retried, never interpreted as an outside unstar.
             if nd is not None and state.nd_id:
-                await (nd.star if state.liked else nd.unstar)(**{
-                    "song_ids" if state.target_type == "track" else state.target_type + "_ids": [state.nd_id]})
                 state.event.mirror_pending = False
             continue
         if state and now - state.received_at < GRACE:
@@ -484,7 +519,7 @@ async def reconcile(s: AsyncSession, user: User, body: dict, *, now: datetime | 
         if state is None and target:
             at = min(dates.get(key) or now, now)
             await record(s, user.id, target, True, ts=at, normalize=False,
-                         operation=f"ndbaseline:{key}", client="navidrome", context="favorite:bootstrap")
+                         operation=f"ndbaseline:{key}", client="navidrome", context="favorite:bootstrap", directory=directory)
             changed += 1
         elif state and bool(target) != state.liked and state.nd_id:
             # A known unstar is not overwritten by the same stale baseline on restart.
@@ -494,7 +529,7 @@ async def reconcile(s: AsyncSession, user: User, body: dict, *, now: datetime | 
             at = at if at and state.event.ts < at <= now else now
             await record(s, user.id, target or target_of(state), bool(target), ts=at, normalize=False,
                          operation=f"ndsync:{state.event.event_id}:{int(bool(target))}", client="navidrome",
-                         context="favorite:reconcile")
+                         context="favorite:reconcile", directory=directory)
             changed += 1
     sync = await s.get(NavidromeSync, user.id)
     if sync is None:
@@ -514,7 +549,9 @@ async def sync_user(user: User) -> int:
         body = await nd.get_starred2()
         async with session_scope() as s:
             await enrich_pending_subjects(s, nd)
+        async with session_scope() as s:
             await recover_import_subjects(s, user.id, body, nd)
+        async with session_scope() as s:
             return await reconcile(s, user, body, nd=nd)
     finally:
         await nd.aclose()
@@ -527,6 +564,7 @@ async def enrich_pending_subjects(s: AsyncSession, nd) -> None:
 
     rows = list((await s.execute(select(FavoriteSubject).where(FavoriteSubject.nd_id.is_(None),
                     FavoriteSubject.target_type.in_(("album", "artist"))))).scalars())
+    resolved = []
     for row in rows:
         try:
             nd_id = None
@@ -544,10 +582,16 @@ async def enrich_pending_subjects(s: AsyncSession, nd) -> None:
                 if len(matches) == 1:
                     nd_id = matches[0].get("id")
             if nd_id:
-                await remember(s, FavoriteTarget(target_type=row.target_type, ref=row.ref,
+                resolved.append(FavoriteTarget(target_type=row.target_type, ref=row.ref,
                     **{ND_FIELDS[row.target_type]: nd_id}, target_data=row.data))
         except Exception as exc:
             log.info("favorite subject %s/%s deferred: %r", row.target_type, row.ref, exc)
+
+    if resolved:
+        directory = _subject_map(await s.scalars(select(FavoriteSubject)))
+        for target in resolved:
+            await remember(s, target, directory=directory)
+        await s.flush()
 
 
 async def recover_import_subjects(s: AsyncSession, user_id: int, body: dict, nd) -> None:
@@ -562,6 +606,7 @@ async def recover_import_subjects(s: AsyncSession, user_id: int, body: dict, nd)
         ImportItem.ref.is_not(None)))).all()
     subjects = list((await s.execute(select(FavoriteSubject))).scalars())
     verified = {(x.target_type, x.ref) for x in subjects if x.ref and x.nd_id}
+    resolved = []
     for imp, item, kind in rows:
         typ = "album" if kind == "albums" else "artist"
         if (typ, item.ref) in verified:
@@ -586,13 +631,21 @@ async def recover_import_subjects(s: AsyncSession, user_id: int, body: dict, nd)
                     nd_id = matches[0].get("id")
             if not nd_id:
                 continue
-            await remember(s, FavoriteTarget(target_type=typ, ref=item.ref, **{ND_FIELDS[typ]: nd_id},
-                                              target_data=item.raw_json))
+            resolved.append((imp, FavoriteTarget(target_type=typ, ref=item.ref, **{ND_FIELDS[typ]: nd_id},
+                                                  target_data=item.raw_json)))
             verified.add((typ, item.ref))
+        except Exception as exc:
+            log.info("favorite import metadata %s/%s deferred: %r", typ, item.ref, exc)
+
+    if resolved:
+        directory = _subject_map(subjects)
+        for imp, target in resolved:
+            await remember(s, target, directory=directory)
+            typ = target.target_type
+            nd_id = getattr(target, ND_FIELDS[typ])
             # A verified relationship is metadata even when the imported star has already been removed.
             if any(obj.get("id") == nd_id for obj in body.get(ND_LISTS[typ], [])):
                 opt = "liked_album_ids" if typ == "album" else "liked_artist_ids"
                 opts = imp.options_json or {}
                 imp.options_json = {**opts, opt: list(dict.fromkeys([*(opts.get(opt) or []), nd_id]))}
-        except Exception as exc:
-            log.info("favorite import metadata %s/%s deferred: %r", typ, item.ref, exc)
+        await s.flush()

@@ -126,6 +126,7 @@ async def _rank_catalog(q: str, primary: str, res: SearchResults) -> None:
 
     if query and not (
         any(track_score(t) >= 0.9 for t in res.tracks) or any(name_score(query, a.name) >= 0.9 for a in res.artists)
+        or any(exact_name(query, a.title, a.artist) for a in res.albums)
     ):
         variants = [v for v in alternatives(q) if v.casefold() != primary.casefold()][:2]
 

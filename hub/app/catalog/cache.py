@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from typing import Any
 
 from sqlalchemy import delete, select
 from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy.exc import OperationalError
 
 from app.db import session_scope, task_holds_write
 from app.models import CatalogCache, utcnow
@@ -23,15 +25,31 @@ async def cache_get(key: str) -> Any | None:
         return row.payload_json.get("v")
 
 
-async def cache_set(key: str, value: Any, ttl_s: int) -> None:
+async def cache_set(key: str, value: Any, ttl_s: int, *, optional: bool = False) -> None:
     if task_holds_write():
         return  # the caller's own write transaction holds the lock: caching now would wait for itself (see db.py)
     # upsert: concurrent producers of the same key (e.g. gathered page fetches) must not collide
     row = {"key": key, "payload_json": {"v": value}, "ttl_s": ttl_s, "fetched_at": utcnow()}
     stmt = insert(CatalogCache).values(**row)
     stmt = stmt.on_conflict_do_update(index_elements=[CatalogCache.key], set_={k: stmt.excluded[k] for k in row if k != "key"})
-    async with session_scope() as s:
-        await s.execute(stmt)
+    try:
+        async with session_scope() as s:
+            if not optional:
+                await s.execute(stmt)
+                return
+            # A fetched response is useful even if another writer owns SQLite.
+            # Restore the connection's normal timeout before it goes back to the pool.
+            conn = await s.connection()
+            previous = (await conn.exec_driver_sql("PRAGMA busy_timeout")).scalar_one()
+            try:
+                await conn.exec_driver_sql("PRAGMA busy_timeout=100")
+                await conn.execute(stmt)
+            finally:
+                await conn.exec_driver_sql(f"PRAGMA busy_timeout={int(previous)}")
+    except OperationalError as exc:
+        code = getattr(exc.orig, "sqlite_errorcode", 0) & 0xFF
+        if not optional or code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise
 
 
 async def cache_set_many(values: dict[str, Any], ttl_s: int) -> None:
@@ -59,7 +77,7 @@ async def cached(key: str, ttl_s: int, producer: Callable[[], Awaitable[Any]]) -
         return hit
     value = await producer()
     if value is not None:
-        await cache_set(key, value, ttl_s)
+        await cache_set(key, value, ttl_s, optional=True)
     return value
 
 

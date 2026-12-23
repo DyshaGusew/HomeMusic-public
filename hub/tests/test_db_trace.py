@@ -66,3 +66,20 @@ async def test_the_cache_does_not_wait_for_its_own_tasks_write_lock(engine):
     assert await cache_get("dz:album:1") is None  # not cached then
     assert await cached("dz:album:1", 60, produce) == {"album": 1}
     assert await cache_get("dz:album:1") == {"album": 1}  # outside a held transaction it is cached as before
+
+
+async def test_catalog_result_survives_concurrent_writer(engine):
+    from app.catalog.cache import cache_get, cached
+
+    async def produce():
+        return {"tracks": ["a"]}
+
+    async with db.session_scope() as writer:
+        await queue.enqueue(writer, "probe", {})
+        result = await asyncio.wait_for(cached("dz:search:busy", 60, produce), 1)
+        assert result == {"tracks": ["a"]}
+        assert await cache_get("dz:search:busy") is None
+        async with db.engine().connect() as conn:
+            assert (await conn.exec_driver_sql("PRAGMA busy_timeout")).scalar_one() == 30000
+    assert await cached("dz:search:busy", 60, produce) == result
+    assert await cache_get("dz:search:busy") == result
