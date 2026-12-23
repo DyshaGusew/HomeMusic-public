@@ -456,7 +456,7 @@ function play(a: HTMLAudioElement) {
 }
 
 /** `auto`: reached by the previous track ending; a track that can't be played is then skipped. */
-function start(queue: readonly ListenTrack[], index: number, auto = false, position = 0, autoplay = true) {
+function start(queue: readonly ListenTrack[], index: number, auto = false, position = 0, autoplay = true, selected = false) {
   const track = queue[index];
   const a = el();
   reportEnd();
@@ -478,7 +478,8 @@ function start(queue: readonly ListenTrack[], index: number, auto = false, posit
   const previousUrl = playingObjectUrl;
   playingObjectUrl = cached ? URL.createObjectURL(cached) : null;
   a.preload = saveData ? 'metadata' : 'auto';
-  a.src = playingObjectUrl ?? listenStreamUrl(track.ref, quality);
+  const fastest = selected && track.ref.startsWith('dz:') && !track.rec && !/^(wave|mix|smart):/.test(listContext);
+  a.src = playingObjectUrl ?? listenStreamUrl(track.ref, quality, fastest);
   if (previousUrl) URL.revokeObjectURL(previousUrl);
   if (autoplay) play(a);
   else a.load();
@@ -491,7 +492,7 @@ function start(queue: readonly ListenTrack[], index: number, auto = false, posit
   });
   setMediaAction('previoustrack', prev);
   prefetchNext();
-  api.listen(track.ref, ctl.signal).then(
+  api.listen(track.ref, ctl.signal, false, quality, fastest).then(
     (info) => {
       if (resolving !== ctl) return;
       set({ info, duration: info.kind === 'preview' ? (info.duration_s ?? 30) : state.duration });
@@ -689,10 +690,10 @@ export function listen(track: ListenTrack, queue?: readonly ListenTrack[], conte
                        opts?: { shuffle?: boolean }) {
   if (state.track?.ref === track.ref && state.phase !== 'error') return toggle();
   if (opts?.shuffle !== undefined) setModes({ shuffle: opts.shuffle });
-  startList(track, queue, context, origin);
+  startList(track, queue, context, origin, true, true);
 }
 
-function startList(track: ListenTrack, queue?: readonly ListenTrack[], context?: string, origin?: LaunchOrigin, allowSmart = true) {
+function startList(track: ListenTrack, queue?: readonly ListenTrack[], context?: string, origin?: LaunchOrigin, allowSmart = true, selected = false) {
   listContext = context ?? routeContext();
   listLaunch = newLaunch(listContext, origin);
   const list = queue?.some((t) => t.ref === track.ref) ? queue : [track];
@@ -702,7 +703,7 @@ function startList(track: ListenTrack, queue?: readonly ListenTrack[], context?:
   if (state.shuffle && !listContext.startsWith('wave:') && list.length > 1) {
     unshuffled = list;
     set({ smart: false });
-    start([list[at], ...shuffled(list.filter((_, i) => i !== at))], 0);
+    start([list[at], ...shuffled(list.filter((_, i) => i !== at))], 0, false, 0, true, selected);
     // the smart shuffle chosen and this list is a playlist / «Понравившиеся»: the Hub orders it and puts recommendations
     // in, a moment after the tapped track has started (the plain shuffle plays until then)
     if (allowSmart && smartChosen && smartHooks?.canStart()) {
@@ -712,7 +713,7 @@ function startList(track: ListenTrack, queue?: readonly ListenTrack[], context?:
   } else {
     unshuffled = null;
     set({ smart: false });
-    start(list, at);
+    start(list, at, false, 0, true, selected);
   }
 }
 
@@ -973,7 +974,7 @@ export function moveInQueue(from: number, to: number) {
 /** A tap on a track of the queue: it plays now, the queue stays as it is. */
 export function playQueueAt(index: number) {
   if (index === state.index) return toggle();
-  if (index >= 0 && index < state.queue.length) start(state.queue, index);
+  if (index >= 0 && index < state.queue.length) start(state.queue, index, false, 0, true, true);
 }
 
 /** More tracks of a list were loaded (search results): if it is the list playing, it plays on through them too. */

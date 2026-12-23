@@ -82,6 +82,7 @@ MISS_TTL_S = 30 * 60  # the prefetch skips a track that was not found for this l
 TRANSIENT_TTL_S = 60
 # Fewer search results than a download's 15 (when its API fails, YouTube Music looks up each one) and no track pages
 SEARCH_LIMIT = 4
+SELECTED_SEARCH_LIMIT = 15
 PROBE_RANGE = "bytes=0-0"
 HEARD_CHECK_WAIT_S = 10  # a download waits this long for the check of the file just heard
 PREFETCH_WORKERS = 6
@@ -140,6 +141,7 @@ class Choice:
 class _Job:
     task: asyncio.Task[Choice]
     prio: Priority
+    race: asyncio.Future[None] = field(default_factory=lambda: asyncio.get_running_loop().create_future())
 
 
 @dataclass(eq=False)
@@ -208,7 +210,7 @@ def _preview(c: Choice) -> bool:
 
 
 async def choose(ref: str, *, background: bool = False, stale: Choice | None = None, full_only: bool = False,
-                 probe: bool | None = None) -> Choice:
+                 probe: bool | None = None, fastest: bool = False) -> Choice:
     """The pick for `ref`: in memory, remembered or found now. Concurrent callers share one resolution, which
     also survives the caller going away (the next tap finds it ready). `background`: a prefetch, which yields to
     user requests (a user request joining it lifts it). `stale`: this pick did not open, find another."""
@@ -232,12 +234,14 @@ async def choose(ref: str, *, background: bool = False, stale: Choice | None = N
         job.task.add_done_callback(done)
     elif not background:
         job.prio.foreground()
+    if fastest and not background and not job.race.done():
+        job.race.set_result(None)
     choice = await asyncio.shield(job.task)
     if full_only and _preview(choice) and choice.kind != "preview":
         raise ListenError(503, "Полная версия недоступна")
     if full_only and choice.kind == "preview":
         # A foreground request may have joined an older browser/prefetch resolution.
-        return await choose(ref, background=background, stale=choice, full_only=True, probe=probe)
+        return await choose(ref, background=background, stale=choice, full_only=True, probe=probe, fastest=fastest)
     return choice
 
 
@@ -255,12 +259,12 @@ def _light_ident(ident: str, quality: str | None) -> str:
 
 
 async def open_media(ref: str, range_header: str | None, *, ahead: bool = False, quality: str | None = None,
-                     full_only: bool = False) -> Media:
+                     full_only: bool = False, fastest: bool = False) -> Media:
     """The audio for the client's Range: the library file, a local copy, the server copy of the picked file (a
     preview: the upstream). `ahead`: the app loads a track of its queue ahead; its server copy waits for those of
     played tracks. `quality` "mobile": the light variant when the file is heavy (`app.light`). A pick none of whose
     files opens is replaced by a new one (once)."""
-    c = await choose(ref, background=ahead, full_only=full_only)
+    c = await choose(ref, background=ahead, full_only=full_only, fastest=fastest)
     lite = quality in (MOBILE, MOBILE_AAC)
     for retry in (False, True):
         if c.kind == "library":
@@ -294,7 +298,7 @@ async def open_media(ref: str, range_header: str | None, *, ahead: bool = False,
             break
         if retry:
             raise cp.failed
-        c = await choose(ref, background=ahead, stale=c, full_only=full_only)
+        c = await choose(ref, background=ahead, stale=c, full_only=full_only, fastest=fastest)
     resp, src = await open_stream(c, range_header)
     _heard(c)
     media = _upstream_media(c, resp, src)
@@ -840,8 +844,8 @@ async def _opens_bounded(choice: Choice) -> bool:
         return False
 
 
-async def _search(ref: str, p: Provider, pq: TrackQuery, trouble: list[str]) -> list[Candidate]:
-    cands, err = await search_provider(p, pq, 0, limit=SEARCH_LIMIT, enrich_top_n=0)
+async def _search(ref: str, p: Provider, pq: TrackQuery, trouble: list[str], limit: int) -> list[Candidate]:
+    cands, err = await search_provider(p, pq, 0, limit=limit, enrich_top_n=0)
     if err:
         log.info("listen %s: %s", ref, err)
         trouble.append(err)
@@ -852,10 +856,16 @@ async def _search_sources(
     ref: str, providers: list[Provider], pq: TrackQuery, trouble: list[str],
     full: Callable[[list[Candidate]], Choice], *, probe: bool,
 ) -> Choice | None:
-    """Search all sources within one deadline; check the results in configured order."""
+    """Search all sources within one deadline; a manual tap can promote a running prefetch to completion order."""
     loop = asyncio.get_running_loop()
     deadline: asyncio.Future[set[asyncio.Task]] = loop.create_future()
-    searches = [(p, _spawn(_search(ref, p, pq, trouble))) for p in providers]
+    job = _inflight.get(ref)
+    race = job.race if job else loop.create_future()
+    limit = SELECTED_SEARCH_LIMIT if race.done() else SEARCH_LIMIT
+    searches = [(p, _spawn(_search(ref, p, pq, trouble, limit))) for p in providers]
+    completed: list[asyncio.Task] = []
+    for _, task in searches:
+        task.add_done_callback(completed.append)
 
     def expire() -> None:
         expired = set()
@@ -874,13 +884,22 @@ async def _search_sources(
         # Keep both searches alive: if the quicker file fails the probe we still need the other.
         if [p.name for p, _ in searches[:2]] == ["hitmoz", "hitmos_fm"]:
             first, second = searches[0][1], searches[1][1]
-            await asyncio.wait((first, second, deadline), return_when=asyncio.FIRST_COMPLETED)
-            if not first.done() and not deadline.done() and second.result():
-                await asyncio.wait((first, deadline), timeout=MIRROR_GRACE_S, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait((first, second, deadline, race), return_when=asyncio.FIRST_COMPLETED)
+            if not race.done() and not first.done() and not deadline.done() and second.result():
+                await asyncio.wait((first, deadline, race), timeout=MIRROR_GRACE_S, return_when=asyncio.FIRST_COMPLETED)
                 if not first.done():
                     searches[0], searches[1] = searches[1], searches[0]
-        for provider, task in searches:
-            await asyncio.wait((task, deadline), return_when=asyncio.FIRST_COMPLETED)
+        pending = {task: provider for provider, task in searches}
+        while pending:
+            task = next(iter(pending))
+            if not race.done():
+                await asyncio.wait((task, deadline, race), return_when=asyncio.FIRST_COMPLETED)
+            if race.done() and not deadline.done():
+                await asyncio.wait((*pending, deadline), return_when=asyncio.FIRST_COMPLETED)
+            if race.done():
+                # Keep completion order even if the tap joined after several results arrived.
+                task = next((t for t in completed if t in pending), task)
+            provider = pending.pop(task)
             if deadline.done() and task in deadline.result():
                 continue
             if cands := task.result():

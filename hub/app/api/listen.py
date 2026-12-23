@@ -30,20 +30,20 @@ async def lyrics_for_track(title: str = Query(min_length=1, max_length=512),
         raise HTTPException(503, str(e)) from e
 
 
-async def _choose(ref: str, *, background: bool = False, full: bool = False) -> listen.Choice:
+async def _choose(ref: str, *, background: bool = False, full: bool = False, fastest: bool = False) -> listen.Choice:
     try:
-        return await listen.choose(ref, background=background, probe=False, full_only=full)
+        return await listen.choose(ref, background=background, probe=False, full_only=full, fastest=fastest and not background)
     except listen.ListenError as e:
         raise HTTPException(e.status, str(e)) from e
 
 
 @router.get("", response_model=ListenOut)
 async def resolve(ref: str, ahead: bool = False, wait: bool = False, full: bool = False, q: str | None = None,
-                  user: User = Depends(current_user)):
+                  fastest: bool = False, user: User = Depends(current_user)):
     """Picks the file (may take a while: providers are searched), then the client plays `stream_url`. `ahead`: the
     client plays it next — the Hub also downloads the file to its disk. `wait` holds the response until that copy
     settles, allowing the client to load the queue in order."""
-    c = await _choose(ref, background=ahead, full=full)
+    c = await _choose(ref, background=ahead, full=full, fastest=fastest)
     if ahead:
         task = listen.load_light_ahead(c, q) if q in (listen.MOBILE, listen.MOBILE_AAC) else listen.load_ahead(c)
         if wait and task is not None:
@@ -59,7 +59,8 @@ async def resolve(ref: str, ahead: bool = False, wait: bool = False, full: bool 
         bitrate_kbps=cand.bitrate_kbps if cand else None,
         page_url=cand.page_url if cand else None,
         nd_song_id=c.nd_song_id,
-        stream_url=f"/api/listen/stream?ref={quote(c.ref, safe='')}" + ("&full=1" if full else ""),
+        stream_url=f"/api/listen/stream?ref={quote(c.ref, safe='')}" + ("&full=1" if full else "")
+                   + ("&fastest=1" if fastest and not ahead else ""),
     )
 
 
@@ -71,7 +72,7 @@ async def prefetch(body: ListenPrefetchIn, user: User = Depends(current_user)):
 
 
 @router.get("/stream")
-async def stream(ref: str, request: Request, q: str | None = None, full: bool = False, user: User = Depends(current_user)):
+async def stream(ref: str, request: Request, q: str | None = None, full: bool = False, fastest: bool = False, user: User = Depends(current_user)):
     """Audio of the chosen file (Range → 206): the library file, the server copy of the picked file (read while
     it downloads), the copy of a file of a source without plain HTTP audio, or a preview proxied from its source.
     `q=mobile`: the light variant for a metered network (Opus copy of a heavy file, `app.light`); the answer says
@@ -81,7 +82,7 @@ async def stream(ref: str, request: Request, q: str | None = None, full: bool = 
     # `start` event is (app/api/plays.py), and its server copy waits for those of played tracks
     ahead = request.headers.get("x-homemusic-prefetch") == "1"
     try:
-        m = await listen.open_media(ref, rng or None, ahead=ahead, quality=q, full_only=full)
+        m = await listen.open_media(ref, rng or None, ahead=ahead, quality=q, full_only=full, fastest=fastest and not ahead)
     except listen.ListenError as e:
         raise HTTPException(e.status, str(e)) from e
     if m.choice.kind == "full" and not ahead and (not rng or rng.startswith("bytes=0-")):

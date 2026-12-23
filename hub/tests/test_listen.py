@@ -148,8 +148,8 @@ async def test_slow_listen_releases_auth_connection_before_resolving_and_allows_
 
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def choose(ref, *, background=False, full=False):
-        assert not background and not full
+    async def choose(ref, *, background=False, full=False, fastest=False):
+        assert not background and not full and not fastest
         entered.set()
         await release.wait()
         return Choice(ref=ref, kind="preview", artist="QA", title="Song", duration_s=214)
@@ -1040,3 +1040,37 @@ async def test_ready_hitmos_does_not_wait_for_slow_hitmoz_unless_probe_fails(env
     env["fm"].cands = [cand("2", "https://cdn.test/fm.mp3", provider="hitmos_fm")]
     choice = await asyncio.wait_for(listen.choose("dz:100", probe=True), timeout=1)
     assert choice.candidate.provider == ("hitmos_fm" if opens else "hitmoz")
+
+
+@pytest.mark.parametrize("prefetch", [False, True])
+async def test_manual_selection_takes_first_match_even_during_prefetch(env, monkeypatch, prefetch):
+    from app import listen
+    from app.services import svc
+
+    ready = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def slow(q, limit):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    async def fast(q, limit):
+        assert limit == (4 if prefetch else 15)
+        ready.set()
+        return [cand("full", "https://cdn.test/good.mp3", provider="soundcloud")]
+
+    monkeypatch.setattr(env["hm"], "search", slow)
+    fallback = FakeProvider("soundcloud", [], client=env["hm"].client)
+    monkeypatch.setattr(fallback, "search", fast)
+    svc.providers["soundcloud"] = fallback
+    if prefetch:
+        warming = asyncio.create_task(listen.choose("dz:100", background=True))
+        await asyncio.wait_for(ready.wait(), 1)
+    response = await asyncio.wait_for(env["client"].get("/api/listen", params={"ref": "dz:100", "fastest": 1}), 1)
+    assert response.json()["provider"] == "soundcloud"
+    assert "fastest=1" in response.json()["stream_url"]
+    await asyncio.wait_for(cancelled.wait(), 1)
+    if prefetch:
+        assert (await warming).candidate.provider == "soundcloud"
