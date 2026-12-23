@@ -1111,3 +1111,35 @@ async def test_direct_match_skips_video_search(env):
     env["fm"].cands = [cand("7", "https://cdn.test/good.mp3", provider="hitmos_fm")]
     choice = await listen.choose("dz:100", fastest=True)
     assert choice.candidate.provider == "hitmos_fm" and video.searched == 0
+
+
+async def test_six_visible_tracks_do_not_block_tapped_track(env, monkeypatch):
+    from app import listen
+
+    started = set()
+    all_started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def pick(ref, **kwargs):
+        started.add(ref)
+        if len(started) == 6:
+            all_started.set()
+        await release.wait()
+        raise listen.ListenError(404, "missing")
+
+    original = listen._resolve
+
+    async def resolve(ref, **kwargs):
+        if ref == "dz:100":
+            return await original(ref, **kwargs)
+        return await pick(ref, **kwargs)
+
+    monkeypatch.setattr(listen, "_resolve", resolve)
+    env["fm"].cands = [cand("7", "https://cdn.test/good.mp3", provider="hitmos_fm")]
+    listen.prefetch(1, [f"dz:{i}" for i in range(101, 107)])
+    try:
+        await asyncio.wait_for(all_started.wait(), 1)
+        choice = await asyncio.wait_for(listen.choose("dz:100", fastest=True), 1)
+        assert choice.candidate.provider == "hitmos_fm"
+    finally:
+        release.set()

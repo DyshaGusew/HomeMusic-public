@@ -85,7 +85,7 @@ SEARCH_LIMIT = 4
 SELECTED_SEARCH_LIMIT = 15
 PROBE_RANGE = "bytes=0-0"
 HEARD_CHECK_WAIT_S = 10  # a download waits this long for the check of the file just heard
-PREFETCH_WORKERS = 2
+PREFETCH_WORKERS = 6
 PREFETCH_MAX = 40  # tracks per user
 _PLAYABLE_TYPES = ("audio/", "video/")  # googlevideo may label audio-only formats video/*
 LOCAL_DIR = "listen"  # under staging: server copies, and copies of files of sources without plain HTTP audio
@@ -141,6 +141,7 @@ class Choice:
 class _Job:
     task: asyncio.Task[Choice]
     prio: Priority
+    screen: bool = False
     race: asyncio.Future[None] = field(default_factory=lambda: asyncio.get_running_loop().create_future())
 
 
@@ -210,7 +211,7 @@ def _preview(c: Choice) -> bool:
 
 
 async def choose(ref: str, *, background: bool = False, stale: Choice | None = None, full_only: bool = False,
-                 probe: bool | None = None, fastest: bool = False) -> Choice:
+                 probe: bool | None = None, fastest: bool = False, screen: bool = False) -> Choice:
     """The pick for `ref`: in memory, remembered or found now. Concurrent callers share one resolution, which
     also survives the caller going away (the next tap finds it ready). `background`: a prefetch, which yields to
     user requests (a user request joining it lifts it). `stale`: this pick did not open, find another."""
@@ -223,7 +224,7 @@ async def choose(ref: str, *, background: bool = False, stale: Choice | None = N
         prio = Priority(background)
         should_probe = background if probe is None else probe
         coro = _resolve(ref, probe=should_probe or stale is not None, remembered=stale is None, full_only=full_only)
-        job = _Job(asyncio.create_task(coro, context=priority_context(prio)), prio)
+        job = _Job(asyncio.create_task(coro, context=priority_context(prio)), prio, screen=screen)
         _inflight[ref] = job
 
         def done(t: asyncio.Task[Choice], _ref: str = ref) -> None:
@@ -625,9 +626,9 @@ async def _worker() -> None:
 async def _warm(ref: str) -> None:
     """Pick the file and open it once, so a tap streams at once."""
     try:
-        c = await choose(ref, background=True)
+        c = await choose(ref, background=True, screen=True)
         if c.kind == "full" and c.source is None and not await _opens(c):
-            await choose(ref, background=True, stale=c)
+            await choose(ref, background=True, screen=True, stale=c)
     except ListenError as e:
         log.info("listen prefetch %s: %s", ref, e)
         _missed[ref] = time.monotonic() + (MISS_TTL_S if e.status == 404 else TRANSIENT_TTL_S)
@@ -868,10 +869,21 @@ async def _search_sources(
     direct = [p for p in providers if p.name in ("hitmos_fm", "hitmoz")]
     prefer_direct = bool(direct) and (race.done() or in_background())
 
+    # Six visible tracks share a rate-limited mirror. Give queued lookups time to
+    # get a slot, but wake the fallback immediately when the user taps this track.
+    screen = bool(job and job.screen and any(p.name == "hitmos_fm" for p in direct))
+    mirror_done = loop.create_future()
+
     async def lookup(p: Provider) -> list[Candidate]:
         if prefer_direct and p.name in VIDEO_PROVIDERS:
-            await asyncio.sleep(DIRECT_HEAD_START_S)
-        return await _search(ref, p, pq, trouble, limit)
+            if screen and not race.done():
+                await asyncio.wait((mirror_done, race), timeout=SEARCH_TIMEOUT_S, return_when=asyncio.FIRST_COMPLETED)
+            if not mirror_done.done() or mirror_done.result():
+                await asyncio.sleep(DIRECT_HEAD_START_S)
+        results = await _search(ref, p, pq, trouble, limit)
+        if p.name == "hitmos_fm" and not mirror_done.done():
+            mirror_done.set_result(bool(results))
+        return results
 
     searches = [(p, _spawn(lookup(p))) for p in providers]
     completed: list[asyncio.Task] = []
@@ -889,7 +901,7 @@ async def _search_sources(
                 task.cancel()
         deadline.set_result(expired)
 
-    timer = loop.call_later(SEARCH_TIMEOUT_S, expire)
+    timer = loop.call_later(SEARCH_TIMEOUT_S * (2 if screen else 1), expire)
     try:
         # Give Hitmoz a head start in ranking, but don't stall a ready Hitmos.fm match.
         # Keep both searches alive: if the quicker file fails the probe we still need the other.
