@@ -244,3 +244,11 @@ SC_CUTOFF = {"soundcloud": date(2026, 5, 1)}
 )
 def test_uploaded_in_time_drops_files_uploaded_after_the_source_cutoff(c, kept):
     assert uploaded_in_time(c, SC_CUTOFF) is kept
+
+
+def test_old_artist_credit_requires_title_and_duration():
+    q = TrackQuery(artist="плм", title="девчонка-неваляшка", duration_s=176)
+    c = cand("Полматери и Нексюша", "Девчонка-неваляшка", duration_s=176)
+    assert ids(rank_candidates(q, [c], CFG)) == ["1"]
+    for change in ({"duration_s": None}, {"duration_s": 180}, {"title": "город N"}, {"artist": "Нексюша"}):
+        assert not rank_candidates(q, [c.model_copy(update=change)], CFG)

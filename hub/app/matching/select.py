@@ -95,10 +95,16 @@ def rank_candidates(q: TrackQuery, cands: list[Candidate], cfg: MatchingCfg, *, 
         if not manual and ((q.duration_s and c.duration_s and abs(q.duration_s - c.duration_s) > cfg.duration_tolerance_s)
                            or _rejected(c, q_hay, q_kind, cfg)):
             continue
+        # Some mirrors still credit the artist under the original name alongside the guest.
+        artist = c.artist
+        if (q.artist.casefold() == "плм" and re.fullmatch(r"полматери(?: и нексюша)?", artist, re.I)
+                and q.duration_s and c.duration_s and abs(q.duration_s - c.duration_s) <= 2
+                and q.title.casefold() == c.title.casefold()):
+            artist = q.artist
         bd = score(
             q.artist,
             q.title,
-            c.artist,
+            artist,
             c.title,
             query_album=q.album,
             cand_album=c.album,

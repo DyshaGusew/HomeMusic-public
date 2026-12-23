@@ -1098,3 +1098,16 @@ async def test_manual_selection_does_not_wait_for_video_extraction(env, monkeypa
     monkeypatch.setattr(env["fm"], "search", direct)
     choice = await asyncio.wait_for(listen.choose("dz:100", fastest=True), 2)
     assert extracting.is_set() and choice.candidate.provider == "hitmos_fm"
+
+
+async def test_direct_match_skips_video_search(env):
+    from app import listen
+    from app.config import get_settings
+    from app.services import svc
+
+    get_settings().cfg.sources.ru = ["hitmos_fm", "ytdlp"]
+    video = FakeProvider("ytdlp", [], client=env["hm"].client)
+    svc.providers["ytdlp"] = video
+    env["fm"].cands = [cand("7", "https://cdn.test/good.mp3", provider="hitmos_fm")]
+    choice = await listen.choose("dz:100", fastest=True)
+    assert choice.candidate.provider == "hitmos_fm" and video.searched == 0

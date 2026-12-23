@@ -551,7 +551,7 @@ class HitmozProvider:
             if not force:
                 if self._base_url and elapsed < self.health_ttl_s:
                     return self._base_url
-                if elapsed < DOMAIN_FAILURE_TTL_S and (error := self._health["error"]):
+                if elapsed < DOMAIN_FAILURE_TTL_S and (error := self._health.get("error")):
                     raise ProviderUnavailable(f"hitmoz: ни один домен не отвечает ({error})")
             self._base_url = None
             try:

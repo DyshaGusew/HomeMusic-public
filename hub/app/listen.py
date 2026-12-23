@@ -85,7 +85,7 @@ SEARCH_LIMIT = 4
 SELECTED_SEARCH_LIMIT = 15
 PROBE_RANGE = "bytes=0-0"
 HEARD_CHECK_WAIT_S = 10  # a download waits this long for the check of the file just heard
-PREFETCH_WORKERS = 6
+PREFETCH_WORKERS = 2
 PREFETCH_MAX = 40  # tracks per user
 _PLAYABLE_TYPES = ("audio/", "video/")  # googlevideo may label audio-only formats video/*
 LOCAL_DIR = "listen"  # under staging: server copies, and copies of files of sources without plain HTTP audio
@@ -834,6 +834,8 @@ META_TIMEOUT_S = 1.5
 NAME_TIMEOUT_S = 3.0
 SEARCH_TIMEOUT_S = 5.0
 MIRROR_GRACE_S = 0.35
+DIRECT_HEAD_START_S = 1.25
+VIDEO_PROVIDERS = {"ytdlp", "yt_reupload"}
 # A YouTube file takes ~8 s to extract, then its URL may wait for an ad before the video (`ytdlp.MAX_AD_WAIT_S`)
 OPEN_TIMEOUT_S = 25.0
 
@@ -863,7 +865,15 @@ async def _search_sources(
     job = _inflight.get(ref)
     race = job.race if job else loop.create_future()
     limit = SELECTED_SEARCH_LIMIT if race.done() else SEARCH_LIMIT
-    searches = [(p, _spawn(_search(ref, p, pq, trouble, limit))) for p in providers]
+    direct = [p for p in providers if p.name in ("hitmos_fm", "hitmoz")]
+    prefer_direct = bool(direct) and (race.done() or in_background())
+
+    async def lookup(p: Provider) -> list[Candidate]:
+        if prefer_direct and p.name in VIDEO_PROVIDERS:
+            await asyncio.sleep(DIRECT_HEAD_START_S)
+        return await _search(ref, p, pq, trouble, limit)
+
+    searches = [(p, _spawn(lookup(p))) for p in providers]
     completed: list[asyncio.Task] = []
     for _, task in searches:
         task.add_done_callback(completed.append)
@@ -1448,6 +1458,7 @@ async def _save(c: Choice) -> None:
 def _payload(c: Choice) -> dict:
     return {
         "kind": c.kind,
+        "direct_first": True,
         "artist": c.artist,
         "title": c.title,
         "duration_s": c.duration_s,
@@ -1487,6 +1498,10 @@ async def _remembered(ref: str, *, library: bool = True) -> Choice | None:
                    pquery=d.get("pquery"), heard=bool(d.get("heard")), verified=bool(d.get("verified")))
     except Exception as e:
         log.warning("listen %s: remembered pick unreadable: %r", ref, e)
+        return None
+    if (library and ref.startswith("dz:") and cand and cand.provider in VIDEO_PROVIDERS
+            and not d.get("direct_first") and c.pquery
+            and {"hitmoz", "hitmos_fm"}.intersection(_source_names(c.pquery))):
         return None
     if c.kind == "full" and c.candidate is None:
         return None
