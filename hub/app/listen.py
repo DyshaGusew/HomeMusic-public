@@ -386,7 +386,7 @@ async def _light_source(c: Choice) -> tuple[Path, str] | None:
 async def prepare_wave_file(ref: str) -> bool:
     """Wait for playable bytes from a full source, or a complete file for download-only sources."""
     try:
-        choice = await choose(ref, full_only=True, probe=False)
+        choice = await choose(ref, full_only=True, probe=False, background=in_background())
         if choice.duration_s == PREVIEW_DURATION_S:
             return False
         if choice.kind == "library":
@@ -551,7 +551,8 @@ async def open_stream(choice: Choice, range_header: str | None) -> tuple[httpx.R
             choice.candidate = choice.alternates.pop(0)
             choice.source = None
             choice.verified = choice.candidate.enriched
-            _spawn(_save(choice))
+            if _choices.get(choice.ref) is choice:
+                _spawn(_save(choice))
 
 
 def _media_client() -> httpx.AsyncClient:
@@ -894,11 +895,8 @@ async def _search_sources(
             task = next(iter(pending))
             if not race.done():
                 await asyncio.wait((task, deadline, race), return_when=asyncio.FIRST_COMPLETED)
-            if race.done() and not deadline.done():
-                await asyncio.wait((*pending, deadline), return_when=asyncio.FIRST_COMPLETED)
             if race.done():
-                # Keep completion order even if the tap joined after several results arrived.
-                task = next((t for t in completed if t in pending), task)
+                return await _first_playable(pending, completed, deadline, trouble, full, probe)
             provider = pending.pop(task)
             if deadline.done() and task in deadline.result():
                 continue
@@ -914,6 +912,43 @@ async def _search_sources(
             for _, task in searches:
                 if not task.done():
                     task.cancel()
+
+
+async def _first_playable(pending: dict, completed: list, deadline: asyncio.Future, trouble: list[str],
+                          full: Callable[[list[Candidate]], Choice], probe: bool) -> Choice | None:
+    """Let a direct file win while a video URL is being extracted or a local copy is loading."""
+    opening: dict[asyncio.Task, Choice] = {}
+    try:
+        while pending or opening:
+            if deadline.done():
+                for expired in deadline.result():
+                    pending.pop(expired, None)
+            for task in completed:
+                if task not in pending:
+                    continue
+                provider = pending.pop(task)
+                if not (cands := task.result()):
+                    continue
+                choice = full(cands)
+                if not probe and not _downloads_only(choice) and provider.name not in ("ytdlp", "yt_reupload"):
+                    return choice
+                opening[asyncio.create_task(_opens_bounded(choice))] = choice
+            for task in list(opening):
+                if task.done():
+                    choice = opening.pop(task)
+                    if task.result():
+                        return choice
+                    trouble.append(f"{choice.candidate.provider}: файлы не открываются")
+            wait = [*pending, *opening]
+            if wait:
+                if not deadline.done():
+                    wait.append(deadline)
+                await asyncio.wait(wait, return_when=asyncio.FIRST_COMPLETED)
+        return None
+    finally:
+        for task in opening:
+            task.cancel()
+        await asyncio.gather(*opening, return_exceptions=True)
 
 
 async def _resolve_hitmoz(ref: str, id_: str, probe: bool) -> Choice:

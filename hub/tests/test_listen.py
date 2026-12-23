@@ -1074,3 +1074,27 @@ async def test_manual_selection_takes_first_match_even_during_prefetch(env, monk
     await asyncio.wait_for(cancelled.wait(), 1)
     if prefetch:
         assert (await warming).candidate.provider == "soundcloud"
+
+
+async def test_manual_selection_does_not_wait_for_video_extraction(env, monkeypatch):
+    from app import listen
+    from app.config import get_settings
+    from app.services import svc
+
+    extracting = asyncio.Event()
+    get_settings().cfg.sources.ru = ["hitmos_fm", "ytdlp"]
+    video = FakeProvider("ytdlp", [cand("vid", "https://cdn.test/good.mp3", provider="ytdlp")], client=env["hm"].client)
+    svc.providers["ytdlp"] = video
+
+    async def blocked(c):
+        extracting.set()
+        await asyncio.Event().wait()
+
+    async def direct(q, limit):
+        await extracting.wait()
+        return [cand("7", "https://cdn.test/good.mp3", provider="hitmos_fm")]
+
+    monkeypatch.setattr(video, "stream", blocked)
+    monkeypatch.setattr(env["fm"], "search", direct)
+    choice = await asyncio.wait_for(listen.choose("dz:100", fastest=True), 2)
+    assert extracting.is_set() and choice.candidate.provider == "hitmos_fm"

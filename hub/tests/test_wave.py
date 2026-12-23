@@ -1068,3 +1068,27 @@ def test_personal_finish_gives_smaller_sound_boost_than_repeat_or_like():
     track.liked = True
     measure()
     assert scores[0] < scores[1] < scores[2]
+
+
+async def test_prepared_wave_is_private_until_consumed_and_invalidated_by_events(env, monkeypatch):
+    from app.db import session_scope
+    from app.models import User, WaveSession
+
+    uid = env["admin"]
+    await history(uid)
+    seen = fake_sources(monkeypatch, [tr(5000 + i) for i in range(20)])
+    async with session_scope() as s:
+        user = await s.get(User, uid)
+    await wave._warm_user(user)
+    draft = wave._prepared[uid]
+    assert len(draft.tracks) == 2
+    async with session_scope() as s:
+        assert await s.get(WaveSession, draft.sid) is None
+    r = await env["client"].post("/api/wave/start", json={"client": "pwa"})
+    assert r.json()["session_id"] == draft.sid
+    assert len(seen["seed"]) == 1 and uid not in wave._prepared
+    await wave._warm_user(user)
+    stale = wave._prepared[uid]
+    await env["client"].post("/api/plays/events", json={"events": [ev("start", "dz:100")]})
+    r = await env["client"].post("/api/wave/start", json={})
+    assert r.json()["session_id"] != stale.sid

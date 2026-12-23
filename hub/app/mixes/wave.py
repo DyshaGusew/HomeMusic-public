@@ -1334,6 +1334,116 @@ async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, or
     async with session_scope() as s:
         await clear_old(s)
         mode = mode or (await settings_of(s, user.id)).mode
+    prepared = None
+    if not seed and user.id in _prepared:
+        version = await _version(user.id)
+        draft = _prepared.pop(user.id, None)
+        if draft and draft.valid(version) and draft.rt.mode == mode:
+            prepared = draft
+        elif draft:
+            draft.discard()
+    if prepared is None:
+        prepared = await _build_start(user, seed, mode, client)
+    sid, rt, tracks = prepared.sid, prepared.rt, prepared.tracks
+    rt.browser = client == "pwa"
+    seed_json = rt.origin_seed
+    async with session_scope() as s:
+        s.add(WaveSession(id=sid, user_id=user.id, mode=mode, seed_json=seed_json, state_json={}, origin=origin,
+                          client=client, restart_of=restart_of, taste_model=cfg.taste_model, request_json=request))
+    _rt[sid] = rt
+    async with rt.lock:
+        await _record_batch(sid, rt, tracks, prepared.values)
+        if not tracks or (rt.browser and rt.state.pool_size() < POOL_LOW):
+            _refill(sid, rt, depleted=len(tracks) < BATCH)
+        pending = bool(rt.pending_sources())
+    return Batch(sid, title_of(seed_json), mode, seed_json, tracks, pending)
+
+
+@dataclass
+class _Prepared:
+    sid: str
+    rt: Runtime
+    tracks: list[build.Cand]
+    values: dict[str, float]
+    version: tuple | None = None
+    created: float = field(default_factory=time.monotonic)
+
+    def valid(self, version: tuple) -> bool:
+        return self.version == version and time.monotonic() - self.created < 1800
+
+    def discard(self) -> None:
+        for task in self.rt.tasks:
+            task.cancel()
+
+
+_prepared: dict[int, _Prepared] = {}
+
+
+async def _version(uid: int) -> tuple:
+    from app.insights.analytics import local
+    from app.models import Dislike, MixSettings
+
+    async with session_scope() as s:
+        row = (await s.execute(select(
+            User.listening_reset_at,
+            select(func.max(PlayEvent.id)).where(PlayEvent.user_id == uid).scalar_subquery(),
+            select(func.max(Dislike.id)).where(Dislike.user_id == uid).scalar_subquery(),
+            select(func.count(Dislike.id)).where(Dislike.user_id == uid).scalar_subquery(),
+            select(MixSettings.updated_at).where(MixSettings.user_id == uid).scalar_subquery(),
+            select(func.max(Track.id)).scalar_subquery(),
+            select(func.count(Track.id)).scalar_subquery(),
+        ).where(User.id == uid))).one()
+    return (*row, local(utcnow(), get_settings().timezone).date())
+
+
+async def _warm_user(user: User) -> None:
+    from app.mixes.core import settings_of
+
+    uid = user.id
+    async with session_scope() as s:
+        mode = (await settings_of(s, uid)).mode
+    version = await _version(uid)
+    current = _prepared.get(uid)
+    if current and current.valid(version):
+        return
+    if current:
+        _prepared.pop(uid).discard()
+    draft = await _build_start(user, None, mode, None, warm=True)
+    if draft.tracks and version == await _version(uid):
+        draft.version = version
+        _prepared[uid] = draft
+        log.info("wave: prepared %d tracks for user %s", len(draft.tracks), uid)
+    else:
+        draft.discard()
+
+
+async def warm_loop() -> None:
+    """One user at a time. Never create sessions or record impressions before a real start."""
+    from app.net import Priority, priority_context
+
+    while True:
+        try:
+            async with session_scope() as s:
+                users = list(await s.scalars(select(User).where(User.last_seen_at >= utcnow() - timedelta(days=7))
+                                             .order_by(User.last_seen_at.desc())))
+            for uid in _prepared.keys() - {user.id for user in users}:
+                _prepared.pop(uid).discard()
+            for user in users:
+                try:
+                    await asyncio.create_task(_warm_user(user), context=priority_context(Priority(True)))
+                except WaveError:
+                    pass
+                except Exception:
+                    log.exception("wave: preparation failed for user %s", user.id)
+        except Exception:
+            log.exception("wave: preparation cycle failed")
+        await asyncio.sleep(30)
+
+
+async def _build_start(user: User, seed: dict[str, Any] | None, mode: str, client: str | None,
+                       *, warm: bool = False) -> _Prepared:
+    cfg = get_settings().cfg.mixes
+
     async def load_seed():
         if seed and seed.get("chart"):
             chart, tracks = await _chart_seed(seed["chart"])
@@ -1372,10 +1482,6 @@ async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, or
                                          ("nd_artist_id", seed_artist.get("nd_artist_id"))) if v}
                  if seed_artist else None)
     rt.origin_seed = seed_json
-    async with session_scope() as s:
-        s.add(WaveSession(id=sid, user_id=user.id, mode=mode, seed_json=seed_json, state_json={}, origin=origin,
-                          client=client, restart_of=restart_of, taste_model=cfg.taste_model, request_json=request))
-    _rt[sid] = rt
     async with rt.lock:
         first = None
         if seed_track is not None:
@@ -1392,11 +1498,9 @@ async def start(user: User, seed: dict[str, Any] | None, mode: str | None, *, or
         gens = (chart_generators(profile, chart_tracks, chart_tracks[:CHART_SEEDS]) if chart is not None
                 else generators(profile, seed_track, seed_artist, seeds))
         await _gather(sid, rt, list(gens.items()), lambda: len(rt.state.pool) >= 2 * BATCH)
-        tracks = await _hand_out(sid, rt, set(), first, early=client == "pwa")
-        if not tracks or (rt.browser and rt.state.pool_size() < POOL_LOW):
-            _refill(sid, rt, depleted=len(tracks) < BATCH)
-        pending = bool(rt.pending_sources())
-    return Batch(sid, title_of(seed_json), mode, seed_json, tracks, pending)
+        values: dict[str, float] = {}
+        tracks = await _hand_out(sid, rt, set(), first, early=client == "pwa", draft_values=values, warm=warm)
+    return _Prepared(sid, rt, tracks, values)
 
 
 async def next_batch(user: User, sid: str, played: list[Any], queued: list[str], visited: Sequence[str] = ()) -> Batch:
@@ -1445,7 +1549,8 @@ async def next_batch(user: User, sid: str, played: list[Any], queued: list[str],
 
 
 async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand | None = None, *,
-                    early: bool = False) -> list[build.Cand]:
+                    early: bool = False, draft_values: dict[str, float] | None = None,
+                    warm: bool = False) -> list[build.Cand]:
     """Picks the next batch; it becomes the client's queue (the rest of the old one goes back to the pool). Their
     files are picked by the Hub now."""
     from app import listen
@@ -1463,8 +1568,8 @@ async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand |
     async with session_scope() as s:
         repeat_limit = await _daily_repeat_limit(s, rt.user_id)
     # Keep startup small. Subsequent browser refills need a reserve for rapid skipping.
-    target = 2 * BATCH if rt.browser and not early else BATCH
-    candidates = await asyncio.to_thread(pick, st, rt.profile, rt.mode, await _vectors(rt), n=target + BATCH,
+    target = 2 if warm else (2 * BATCH if rt.browser and not early else BATCH)
+    candidates = await asyncio.to_thread(pick, st, rt.profile, rt.mode, await _vectors(rt), n=target + (1 if warm else BATCH),
                                          queued=queued, first=first, values=values, repeat_limit=repeat_limit)
     # Probe substitutes concurrently, but give higher-ranked candidates time to finish.
     checks = {asyncio.create_task(listen.prepare_wave_file(c.track.ref)): c.track.ref for c in candidates}
@@ -1509,6 +1614,16 @@ async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand |
         st.offered[c.track.ref] = fp_of(c)
         if RADIOS.intersection(c.gens) and (refs := st.origins.get(fp_of(c))):
             st.radio_from[c.track.ref] = sorted(set(refs) - {c.track.ref})
+    if draft_values is not None:
+        draft_values.update(values)
+    else:
+        await _record_batch(sid, rt, tracks, values)
+    return tracks
+
+
+async def _record_batch(sid: str, rt: Runtime, tracks: list[build.Cand], values: dict[str, float]) -> None:
+    from app import listen
+
     await _save(sid, rt)
     try:  # its own transaction after the state's: a failure here never costs the wave its answer or its state
         async with session_scope() as s:
@@ -1519,7 +1634,6 @@ async def _hand_out(sid: str, rt: Runtime, queued: set[str], first: build.Cand |
     if not rt.browser:
         listen.warm_light([f"nd:{c.nd_song_id}" if c.nd_song_id else c.track.ref for c in tracks
                            if c.nd_song_id or c.track.source != "nd"])
-    return tracks
 
 
 async def save_items(s: AsyncSession, sid: str, user_id: int, tracks: list[build.Cand],
@@ -1569,6 +1683,9 @@ async def reset() -> None:
         for t in rt.tasks:
             t.cancel()
     _rt.clear()
+    for draft in _prepared.values():
+        draft.discard()
+    _prepared.clear()
 
 
 def generator_title(name: str) -> str:

@@ -73,6 +73,7 @@ async def lifespan(app: FastAPI):
         tasks.append(asyncio.create_task(scheduler_loop(), name="scheduler"))
         tasks.append(asyncio.create_task(scrobbles_loop(), name="scrobbles"))
         tasks.append(asyncio.create_task(schedule_loop(), name="mixes"))
+        tasks.append(asyncio.create_task(wave.warm_loop(), name="wave-warm"))
         tasks.append(asyncio.create_task(playlist_adds_loop(), name="playlist-adds"))
         tasks.append(asyncio.create_task(charts.charts_loop(), name="charts"))
         tasks.append(asyncio.create_task(nightly_loop(), name="new-releases"))
