@@ -278,3 +278,13 @@ async def test_second_call_is_served_from_cache(dz: DeezerClient, respx_mock: re
     finally:
         await other._client.aclose()
     assert album_routes["album"].call_count == 1
+
+
+async def test_concurrent_track_lookups_share_a_single_fetch(dz, respx_mock):
+    import asyncio
+
+    route = respx_mock.get(f"{BASE_URL}/track/{TRACK_ID}").respond(json=load("track"))
+    tracks = await asyncio.gather(*(dz.get_track(TRACK_ID) for _ in range(6)))
+    assert route.call_count == 1
+    assert len({t.ref for t in tracks}) == 1
+    assert not dz._loading

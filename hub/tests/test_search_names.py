@@ -107,3 +107,28 @@ async def test_lyrics_search_streams_the_first_match_before_the_second_provider(
         rest = [item async for item in results]
     assert [event for event, _ in rest] == ["result", "done"]
     assert rest[0][1]["title"] == "Другая песня" and rest[0][1]["track"] is None
+
+
+async def test_slow_artist_does_not_hide_albums_or_tracks(hub_env, monkeypatch):
+    from app.api import search
+    from app.catalog.models import CatalogAlbum
+
+    class Catalog:
+        async def search(self, q, kinds, limit):
+            if "artist" in kinds:
+                await asyncio.Event().wait()
+            return SearchResults(albums=[CatalogAlbum(ref="dz:7", id="7", source="dz", title="Hello", artist="Adele")])
+
+        async def search_track_page(self, query, offset, limit):
+            return [CatalogTrack(ref="dz:1", id="1", source="dz", artist="Adele", title="Hello")], None
+
+    monkeypatch.setattr(svc, "deezer", Catalog())
+    monkeypatch.setattr(search, "SEARCH_TIMEOUT_S", 0.1)
+    db.init_engine()
+    try:
+        async with db.session_scope() as s:
+            result = await asyncio.wait_for(search.search("Hello", User(id=1), s), 1)
+        assert result.albums[0].ref == "dz:7" and result.tracks[0].ref == "dz:1"
+        assert result.errors == ["Загрузилась только часть каталога Deezer"]
+    finally:
+        await db.dispose()

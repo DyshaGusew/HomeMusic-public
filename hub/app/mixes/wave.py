@@ -1386,7 +1386,9 @@ async def _version(uid: int) -> tuple:
     async with session_scope() as s:
         row = (await s.execute(select(
             User.listening_reset_at,
-            select(func.max(PlayEvent.id)).where(PlayEvent.user_id == uid).scalar_subquery(),
+            select(func.max(PlayEvent.id)).where(
+                PlayEvent.user_id == uid, PlayEvent.kind.not_in(("progress", "interrupted", "error")),
+            ).scalar_subquery(),
             select(func.max(Dislike.id)).where(Dislike.user_id == uid).scalar_subquery(),
             select(func.count(Dislike.id)).where(Dislike.user_id == uid).scalar_subquery(),
             select(MixSettings.updated_at).where(MixSettings.user_id == uid).scalar_subquery(),

@@ -1089,6 +1089,12 @@ async def test_prepared_wave_is_private_until_consumed_and_invalidated_by_events
     assert len(seen["seed"]) == 1 and uid not in wave._prepared
     await wave._warm_user(user)
     stale = wave._prepared[uid]
+    from app.models import PlayEvent
+    async with session_scope() as s:
+        s.add(PlayEvent(user_id=uid, event_id=uuid.uuid4().hex, kind="progress", ref="dz:100",
+                        ts=datetime.now(UTC).replace(tzinfo=None), client="pwa"))
+    await wave._warm_user(user)
+    assert wave._prepared[uid] is stale
     await env["client"].post("/api/plays/events", json={"events": [ev("start", "dz:100")]})
     r = await env["client"].post("/api/wave/start", json={})
     assert r.json()["session_id"] != stale.sid

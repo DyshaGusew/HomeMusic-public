@@ -209,7 +209,8 @@ export async function cachedGet<T>(path: string, signal?: AbortSignal, fresh = f
   const version = cacheVersion;
   try {
     const data = await request<T>('GET', path, { signal });
-    if (!signal?.aborted && version === cacheVersion) savePage(path, data);
+    const partial = path.startsWith('/api/search?') && (data as SearchOut)?.errors?.length;
+    if (!partial && !signal?.aborted && version === cacheVersion) savePage(path, data);
     return data;
   } catch (e) {
     if (version === cacheVersion && e instanceof ApiError && [401, 403, 404].includes(e.status)) {

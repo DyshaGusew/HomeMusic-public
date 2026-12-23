@@ -42,6 +42,7 @@ router = APIRouter(prefix="/api/search", tags=["search"])
 ROW_LIMIT = 12  # artists and albums: one horizontal row each
 TRACK_PAGE = 25  # tracks: the first page, then more as the list is scrolled (GET /api/search/tracks)
 HISTORY_LIMIT = 30
+SEARCH_TIMEOUT_S = 6.0
 
 
 def _recent_queries(user_id: int):
@@ -128,7 +129,12 @@ async def _rank_catalog(q: str, primary: str, res: SearchResults) -> None:
         any(track_score(t) >= 0.9 for t in res.tracks) or any(name_score(query, a.name) >= 0.9 for a in res.artists)
         or any(exact_name(query, a.title, a.artist) for a in res.albums)
     ):
-        variants = [v for v in alternatives(q) if v.casefold() != primary.casefold()][:2]
+        variants = [v for v in alternatives(q) if v.casefold() != primary.casefold()]
+        # A short artist name can hide a valid title in the catalog. Rank against the full query below.
+        tokens = q.split()
+        if len(tokens) >= 3 and len(tokens[0]) <= 3:
+            variants.insert(0, " ".join(tokens[1:]))
+        variants = list(dict.fromkeys(variants))[:2]
 
         async def suggest(variant: str) -> SearchResults:
             if svc.deezer is None:
@@ -176,25 +182,29 @@ async def search(q: str = Query(min_length=1, max_length=512), user: User = Depe
     primary = primary_query(q)
     res: SearchResults | None = None
     if svc.deezer is not None:
-        library, (groups, page) = await asyncio.gather(
+        # Keep successful sections when another endpoint stalls or fails.
+        library, sections = await asyncio.gather(
             search_library(s, q),
             asyncio.gather(
-                svc.deezer.search(primary, kinds=("artist", "album"), limit=ROW_LIMIT),
-                svc.deezer.search_track_page(primary, 0, TRACK_PAGE),
+                asyncio.wait_for(svc.deezer.search(primary, kinds=("artist",), limit=ROW_LIMIT), SEARCH_TIMEOUT_S),
+                asyncio.wait_for(svc.deezer.search(primary, kinds=("album",), limit=ROW_LIMIT), SEARCH_TIMEOUT_S),
+                asyncio.wait_for(svc.deezer.search_track_page(primary, 0, TRACK_PAGE), SEARCH_TIMEOUT_S),
                 return_exceptions=True,
             ),
         )
-        if isinstance(groups, asyncio.CancelledError) or isinstance(page, asyncio.CancelledError):
+        artists, albums, page = sections
+        if any(isinstance(section, asyncio.CancelledError) for section in sections):
             raise asyncio.CancelledError
-        if isinstance(groups, BaseException) or isinstance(page, BaseException):
-            log.warning("deezer search incomplete: groups=%r, tracks=%r",
-                        groups if isinstance(groups, BaseException) else None,
-                        page if isinstance(page, BaseException) else None)
-            out.errors.append("Каталог Deezer недоступен")
-        if not isinstance(groups, BaseException):
-            res = groups
+        errors = [section for section in sections if isinstance(section, BaseException)]
+        if errors:
+            log.warning("deezer search incomplete: %r", errors)
+            out.errors.append("Каталог Deezer недоступен" if len(errors) == 3 else "Загрузилась только часть каталога Deezer")
+        res = SearchResults()
+        if not isinstance(artists, BaseException):
+            res.artists = artists.artists
+        if not isinstance(albums, BaseException):
+            res.albums = albums.albums
         if not isinstance(page, BaseException):
-            res = res if res is not None else SearchResults()
             res.tracks, out.tracks_next = page
     else:
         library = await search_library(s, q)
@@ -242,7 +252,8 @@ async def search_tracks(q: str = Query(min_length=1, max_length=512), offset: in
     if svc.deezer is None:
         return SearchTracksOut()
     try:
-        tracks, nxt = await svc.deezer.search_track_page(primary_query(q), offset, limit)
+        async with asyncio.timeout(SEARCH_TIMEOUT_S):
+            tracks, nxt = await svc.deezer.search_track_page(primary_query(q), offset, limit)
     except Exception as e:
         log.warning("deezer search page failed: %r", e)
         raise HTTPException(502, "Каталог Deezer недоступен") from e

@@ -19,6 +19,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from datetime import date
 from typing import Any, TypeVar
+from weakref import WeakValueDictionary
 
 import httpx
 from pydantic import BaseModel
@@ -181,6 +182,7 @@ class DeezerClient:
 
     def __init__(self, cfg: CatalogCfg, client: httpx.AsyncClient | None = None):
         self.cfg = cfg
+        self._loading: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._own_client = client is None
         self._client = client or make_client(headers={"User-Agent": USER_AGENT})
         self._limiter = WindowLimiter(cfg.deezer_rate.requests, cfg.deezer_rate.per_seconds)
@@ -234,11 +236,17 @@ class DeezerClient:
             items.extend(page)
         return items
 
+    async def _cached(self, key: str, ttl_s: int, produce: Callable[[], Awaitable[Any]]) -> Any:
+        # A tap, a wave and a playlist can request the same uncached track concurrently.
+        # Waiters recheck the cache; a cancelled producer releases the lock for the next one.
+        async with self._loading.setdefault(key, asyncio.Lock()):
+            return await cached(key, ttl_s, produce)
+
     async def _cached_model(self, key: str, ttl_s: int, model: type[M], producer: Callable[[], Awaitable[M]]) -> M:
         async def produce() -> dict[str, Any]:
             return (await producer()).model_dump(mode="json")
 
-        return model.model_validate(await cached(key, ttl_s, produce))
+        return model.model_validate(await self._cached(key, ttl_s, produce))
 
     async def _cached_list(
         self, key: str, ttl_s: int, model: type[M], producer: Callable[[], Awaitable[list[M]]],
@@ -251,7 +259,7 @@ class DeezerClient:
             data = await produce()
             await cache_set(key, data, ttl_s)
         else:
-            data = await cached(key, ttl_s, produce)
+            data = await self._cached(key, ttl_s, produce)
         return [model.model_validate(x) for x in data]
 
     # --- search ----------------------------------------------------------------------------------------------
@@ -303,7 +311,7 @@ class DeezerClient:
                 "next": offset + len(items) if more else None,
             }
 
-        page = await cached(_key("dz:search_page:track", offset, limit, q), self.cfg.ttl_search_s, produce)
+        page = await self._cached(_key("dz:search_page:track", offset, limit, q), self.cfg.ttl_search_s, produce)
         return [CatalogTrack.model_validate(x) for x in page["tracks"]], page["next"]
 
     async def search_tracks(self, artist: str, title: str, limit: int = 10) -> list[CatalogTrack]:

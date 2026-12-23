@@ -319,10 +319,11 @@ function CatalogResults({ q, editing }: { q: string; editing: boolean }) {
     <div className="pb-4">
       {data.errors.length > 0 && (
         <div className="px-4 pt-2">
-          <Notice>{data.errors.join('. ')}</Notice>
+          <Notice>{data.errors.join('. ')} <button type="button" className="underline" disabled={res.loading}
+            onClick={() => res.reload()}>Повторить поиск</button></Notice>
         </div>
       )}
-      {empty && !findLyrics && (
+      {empty && !findLyrics && !data.errors.length && (
         <Empty icon="search" title="Ничего не найдено" text="Попробуйте другое написание или поищите среди файлов в источниках." />
       )}
 
