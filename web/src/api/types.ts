@@ -200,6 +200,7 @@ export interface AlbumOut extends CatalogAlbum {
 }
 
 export interface ArtistPageOut {
+  tracks_cursor?: string | null;
   artist: CatalogArtist;
   top_tracks: TrackOut[];
   albums: AlbumOut[];

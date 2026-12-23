@@ -321,7 +321,13 @@ class AlbumOut(CatalogAlbum):
     tracks: list[TrackOut] | None = None  # type: ignore[assignment]
 
 
+class ArtistTracksOut(BaseModel):
+    tracks: list[TrackOut]
+    cursor: str | None = None
+
+
 class ArtistPageOut(BaseModel):
+    tracks_cursor: str | None = None
     artist: CatalogArtist
     top_tracks: list[TrackOut] = []
     albums: list[AlbumOut] = []

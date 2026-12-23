@@ -1024,7 +1024,7 @@ async def test_ready_hitmos_does_not_wait_for_slow_hitmoz_unless_probe_fails(env
         await release.wait()
         return [cand("1", "https://cdn.test/good.mp3")]
 
-    async def check(choice):
+    async def check(choice, *, read_audio=False):
         if choice.candidate.provider == "hitmos_fm":
             release.set()
             return opens
@@ -1100,7 +1100,7 @@ async def test_manual_selection_does_not_wait_for_video_extraction(env, monkeypa
     assert extracting.is_set() and choice.candidate.provider == "hitmos_fm"
 
 
-async def test_direct_match_skips_video_search(env):
+async def test_direct_match_wins_parallel_video_search(env):
     from app import listen
     from app.config import get_settings
     from app.services import svc
@@ -1110,7 +1110,7 @@ async def test_direct_match_skips_video_search(env):
     svc.providers["ytdlp"] = video
     env["fm"].cands = [cand("7", "https://cdn.test/good.mp3", provider="hitmos_fm")]
     choice = await listen.choose("dz:100", fastest=True)
-    assert choice.candidate.provider == "hitmos_fm" and video.searched == 0
+    assert choice.candidate.provider == "hitmos_fm" and video.searched == 1
 
 
 async def test_six_visible_tracks_do_not_block_tapped_track(env, monkeypatch):
@@ -1143,3 +1143,56 @@ async def test_six_visible_tracks_do_not_block_tapped_track(env, monkeypatch):
         assert choice.candidate.provider == "hitmos_fm"
     finally:
         release.set()
+
+
+async def test_manual_choice_requires_audio_not_just_success_headers(env):
+    from app import listen
+
+    stalled = asyncio.Event()
+    closed = asyncio.Event()
+
+    class Slow(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            stalled.set()
+            await asyncio.Event().wait()
+            yield b"never"
+
+        async def aclose(self):
+            closed.set()
+
+    async def fast(request):
+        await stalled.wait()
+        return ranged(request)
+
+    env["mock"].get("https://cdn.test/stall").mock(
+        return_value=httpx.Response(200, headers={"content-type": "audio/mpeg"}, stream=Slow()))
+    env["mock"].get("https://cdn.test/fast").mock(side_effect=fast)
+    env["hm"].cands = [cand("1", "https://cdn.test/stall")]
+    env["fm"].cands = [cand("2", "https://cdn.test/fast", provider="hitmos_fm")]
+    choice = await asyncio.wait_for(listen.choose("dz:100", fastest=True), 2)
+    assert choice.candidate.provider == "hitmos_fm"
+    assert closed.is_set()
+
+
+async def test_tap_during_background_probe_starts_remaining_probes(env, monkeypatch):
+    from app import listen
+
+    slow_started = asyncio.Event()
+    released = asyncio.Event()
+    env["hm"].cands = [cand("1", "https://cdn.test/stall")]
+    env["fm"].cands = [cand("2", "https://cdn.test/good.mp3", provider="hitmos_fm")]
+
+    async def stalled(c):
+        slow_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            released.set()
+
+    monkeypatch.setattr(env["hm"], "stream", stalled)
+    task = asyncio.create_task(listen.choose("dz:100", background=True, screen=True))
+    await asyncio.wait_for(slow_started.wait(), 1)
+    assert not task.done()
+    choice = await asyncio.wait_for(listen.choose("dz:100", fastest=True), 2)
+    assert (await task) is choice and released.is_set()
+    assert choice.candidate.provider == "hitmos_fm"

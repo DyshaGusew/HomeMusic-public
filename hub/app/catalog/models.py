@@ -84,6 +84,7 @@ class CatalogAlbum(BaseModel):
 
 
 class ArtistPage(BaseModel):
+    tracks_cursor: str | None = None
     artist: CatalogArtist
     top_tracks: list[CatalogTrack] = []
     albums: list[CatalogAlbum] = []  # all releases (albums, singles, EPs, compilations), newest first

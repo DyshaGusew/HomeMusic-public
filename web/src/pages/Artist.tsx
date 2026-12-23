@@ -1,6 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { api } from '../api/client';
-import type { AlbumOut } from '../api/types';
+import type { AlbumOut, ArtistPageOut, TrackOut } from '../api/types';
 import { ArtistLikedTracks } from '../components/ArtistLikedTracks';
 import { ReleaseCard, TrackRow } from '../components/catalog';
 import { LikeButton } from '../components/LikeButton';
@@ -16,7 +16,6 @@ import { canWave, seedKey, startWave, useWave } from '../lib/wave';
 
 export function ArtistPage({ refId }: { refId: string }) {
   const res = useAsync((s) => api.artist(refId, s), [refId]);
-  const [showAllTop, setShowAllTop] = useState(false);
   const [busyRef, setBusyRef] = useState<string | null>(null);
   const [allBusy, setAllBusy] = useState(false);
   const wave = useWave();
@@ -36,7 +35,7 @@ export function ArtistPage({ refId }: { refId: string }) {
       </>
     );
 
-  const { artist, top_tracks, albums, singles, compilations } = res.data;
+  const { artist, albums, singles, compilations } = res.data;
 
   const downloadRelease = async (a: AlbumOut) => {
     setBusyRef(a.ref);
@@ -66,7 +65,6 @@ export function ArtistPage({ refId }: { refId: string }) {
     res.reload(true);
   };
 
-  const top = showAllTop ? top_tracks : top_tracks.slice(0, 5);
   const groups: Array<[string, AlbumOut[]]> = [
     ['Альбомы', albums],
     ['Синглы и EP', singles],
@@ -100,21 +98,7 @@ export function ArtistPage({ refId }: { refId: string }) {
       <ArtistLikedTracks key={artist.ref} name={artist.name} artistRef={artist.ref} />
       <NewReleaseRow albums={res.data.new_releases ?? []} />
 
-      {top_tracks.length > 0 && (
-        <section aria-label="Популярные треки">
-          <SectionTitle>Популярные треки</SectionTitle>
-          {top.map((t, i) => (
-            <TrackRow key={t.ref} track={t} number={i + 1} showAlbum onPlay={() => playList(top_tracks.filter((x) => x.owned), (x) => x.nd_song_id, t)} queue={top_tracks} />
-          ))}
-          {top_tracks.length > 5 && (
-            <div className="px-4 pt-1">
-              <Button small variant="ghost" onClick={() => setShowAllTop((v) => !v)}>
-                {showAllTop ? 'Свернуть' : 'Показать все'}
-              </Button>
-            </div>
-          )}
-        </section>
-      )}
+      <PopularTracks key={artist.ref} page={res.data} />
 
       {groups.map(([title, list]) =>
         list.length ? (
@@ -131,6 +115,67 @@ export function ArtistPage({ refId }: { refId: string }) {
         ) : null,
       )}
     </div>
+  );
+}
+
+const STEP = 10;
+
+function appendTracks(previous: TrackOut[], incoming: TrackOut[]) {
+  const refs = new Set(previous.map((t) => t.ref));
+  const codes = new Set(previous.map((t) => t.isrc).filter(Boolean));
+  return previous.concat(incoming.filter((t) => {
+    if (refs.has(t.ref) || (t.isrc && codes.has(t.isrc))) return false;
+    refs.add(t.ref);
+    if (t.isrc) codes.add(t.isrc);
+    return true;
+  }));
+}
+
+function PopularTracks({ page }: { page: ArtistPageOut }) {
+  const [tracks, setTracks] = useState(page.top_tracks);
+  const [cursor, setCursor] = useState(page.tracks_cursor);
+  const [limit, setLimit] = useState(STEP);
+  const [failed, setFailed] = useState(false);
+  const [scanned, setScanned] = useState(0);
+  const loading = !!cursor && tracks.length < limit && !failed && scanned < 3;
+
+  useEffect(() => {
+    if (!loading || !cursor) return;
+    const ctl = new AbortController();
+    api.artistTracks(page.artist.ref, cursor, ctl.signal).then(
+      (next) => {
+        if (ctl.signal.aborted) return;
+        setTracks((old) => appendTracks(old, next.tracks));
+        setScanned((n) => n + 1);
+        setCursor(next.cursor === cursor ? null : next.cursor);
+      },
+      () => { if (!ctl.signal.aborted) setFailed(true); },
+    );
+    return () => ctl.abort();
+  }, [page.artist.ref, cursor, loading]);
+
+  if (!tracks.length && !cursor) return null;
+  const visible = tracks.slice(0, limit);
+  return (
+    <section aria-label="Популярные треки">
+      <SectionTitle>Популярные треки</SectionTitle>
+      {visible.map((t, i) => (
+        <TrackRow key={t.ref} track={t} number={i + 1} showAlbum queue={tracks}
+          onPlay={() => playList(tracks.filter((x) => x.owned), (x) => x.nd_song_id, t)} />
+      ))}
+      <div className="flex items-center px-4 pt-1">
+        {(cursor || tracks.length > limit) && (
+          <Button small variant="ghost" busy={loading} onClick={() => {
+            setScanned(0);
+            if (failed) setFailed(false);
+            else if (tracks.length >= limit) setLimit((n) => n + STEP);
+          }}>{failed ? 'Повторить загрузку' : 'Показать ещё'}</Button>
+        )}
+        {limit > STEP && (
+          <Button small variant="ghost" onClick={() => { setLimit(STEP); setScanned(0); setFailed(false); }}>Свернуть</Button>
+        )}
+      </div>
+    </section>
   );
 }
 

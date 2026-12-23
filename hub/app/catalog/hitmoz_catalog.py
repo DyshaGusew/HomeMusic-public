@@ -151,12 +151,25 @@ class HitmozCatalog:
             if c.provider_id not in seen:
                 seen.add(c.provider_id)
                 tracks.append(track_from_candidate(c, artist_ref=artist.ref))
-        return ArtistPage(artist=artist, top_tracks=tracks, albums=[]).model_dump(mode="json")
+        cursor = f"hm:{offset}" if offset <= first["max_offset"] and len(candidates) >= offset else None
+        return ArtistPage(artist=artist, top_tracks=tracks, albums=[], tracks_cursor=cursor).model_dump(mode="json")
+
+    async def more_artist_tracks(self, artist_id: str, offset: int) -> tuple[list[CatalogTrack], str | None]:
+        async def produce() -> dict:
+            html, base = await self.provider.fetch_page(f"/artist/{artist_id}/start/{offset}")
+            page = parse_artist_page(html, base)
+            tracks = [track_from_candidate(c, artist_ref=f"hm:{artist_id}") for c in page["tracks"]]
+            nxt = offset + PAGE_SIZE
+            return {"tracks": [t.model_dump(mode="json") for t in tracks],
+                    "cursor": f"hm:{nxt}" if tracks and nxt <= page["max_offset"] else None}
+
+        result = await cached(f"hm:artist_tracks:{artist_id}:{offset}", TTL_S, produce)
+        return [CatalogTrack.model_validate(t) for t in result["tracks"]], result["cursor"]
 
     async def get_artist(self, artist_id: str) -> ArtistPage:
         """`/artist/{id}` (+ up to 2 more pages of 48 tracks). Albums are not listed on hitmoz artist pages."""
         artist_id = str(artist_id)
-        data = await cached(f"hm:artist:{artist_id}", TTL_S, lambda: self._produce_artist(artist_id))
+        data = await cached(f"hm:artist:v2:{artist_id}", TTL_S, lambda: self._produce_artist(artist_id))
         return ArtistPage.model_validate(data)
 
     async def _produce_album(self, album_id: str) -> dict:

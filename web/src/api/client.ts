@@ -6,6 +6,7 @@ import type {
   AlbumOut,
   AlbumPatchIn,
   ArtistPageOut,
+  TrackOut,
   AssistantConfirmIn,
   AssistantTaskOut,
   ChatBriefOut,
@@ -344,6 +345,8 @@ export const api = {
     cachedGet<ProviderSearchOut>(withQuery('/api/search/providers', { q, group }), signal),
   artist: (ref: string, signal?: AbortSignal, fresh = false) =>
     cachedGet<ArtistPageOut>(`/api/catalog/artist/${enc(ref)}`, signal, fresh),
+  artistTracks: (ref: string, cursor: string, signal: AbortSignal) =>
+    cachedGet<{ tracks: TrackOut[]; cursor: string | null }>(withQuery(`/api/catalog/artist/${enc(ref)}/tracks`, { cursor }), signal),
   album: (ref: string, signal?: AbortSignal, fresh = false) =>
     cachedGet<AlbumOut>(`/api/catalog/album/${enc(ref)}`, signal, fresh),
   newReleases: (signal?: AbortSignal) =>

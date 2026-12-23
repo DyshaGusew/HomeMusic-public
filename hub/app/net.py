@@ -26,13 +26,16 @@ class Priority:
     """Whether the current job runs in the background (prefetching what the user may tap). Mutable: a background
     job that a user request joins (`foreground()`) goes first from then on."""
 
-    __slots__ = ("background",)
+    __slots__ = ("background", "waiting")
 
     def __init__(self, background: bool = False):
         self.background = background
+        self.waiting: dict[PrioritySemaphore, int] = {}
 
     def foreground(self) -> None:
         self.background = False
+        for sem in self.waiting:
+            sem.wake_waiters()
 
 
 _priority: contextvars.ContextVar[Priority | None] = contextvars.ContextVar("hm_priority", default=None)
@@ -106,14 +109,22 @@ class PrioritySemaphore:
         self._held = 0
         self._urgent = 0
         self._cond = asyncio.Condition()
+        self._wake_task: asyncio.Task | None = None
 
     async def __aenter__(self) -> None:
         async with self._cond:
-            if in_background():
-                await self._cond.wait_for(
-                    lambda: not in_background() and self._held < self.value
-                    or not self._urgent and self._held < self.value - self.reserve
-                )
+            priority = _priority.get()
+            if priority and priority.background:
+                priority.waiting[self] = priority.waiting.get(self, 0) + 1
+                try:
+                    await self._cond.wait_for(
+                        lambda: (not in_background() and self._held < self.value)
+                        or (not self._urgent and self._held < self.value - self.reserve)
+                    )
+                finally:
+                    priority.waiting[self] -= 1
+                    if not priority.waiting[self]:
+                        del priority.waiting[self]
             else:
                 self._urgent += 1
                 try:
@@ -126,6 +137,10 @@ class PrioritySemaphore:
         async with self._cond:
             self._held -= 1
             self._cond.notify_all()
+
+    def wake_waiters(self) -> None:
+        if self._wake_task is None or self._wake_task.done():
+            self._wake_task = asyncio.create_task(self.kick())
 
     async def kick(self) -> None:
         """Waiters look again: a job waiting for a slot was lifted to the foreground (`Priority.foreground()`)."""

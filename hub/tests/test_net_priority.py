@@ -81,3 +81,22 @@ async def test_priority_semaphore_keeps_a_slot_for_foreground():
     release.set()
     assert await asyncio.wait_for(second, 1) == "ok"
     await first
+
+
+async def test_promoted_tap_wakes_reserved_slot_without_waiting_for_background():
+    sem = PrioritySemaphore(2)
+    priority = Priority(True)
+    started = asyncio.Event()
+
+    async def take():
+        started.set()
+        async with sem:
+            return True
+
+    async with sem:
+        waiting = asyncio.create_task(take(), context=priority_context(priority))
+        await started.wait()
+        assert not waiting.done()
+        priority.foreground()
+        assert await asyncio.wait_for(waiting, 1)
+    assert not priority.waiting

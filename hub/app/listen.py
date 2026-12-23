@@ -8,8 +8,7 @@ search + rank). Picking it is what takes seconds, so it is kept off the tap:
 - the PWA names the tracks on the user's screen (`prefetch`) and the Hub picks them in the background, checking
   that the file opens. Background work yields to taps and downloads (`app.net.Priority`): a hitmoz request or a
   yt-dlp slot goes to a user request first;
-- a tap that finds nothing ready searches all sources at once and takes the first one in source order that has
-  the track. The stream itself opens the file; when it does not open, the next candidate takes over.
+- a manual fastest request races matching sources until one supplies audio. Other requests prefer source order.
 Ranking skips the track page (hitmoz: Explicit/Clean, real bitrate). Once the user has listened, the Hub checks
 the chosen file in the background; a download of that ref tries the heard file first if the check passed.
 Owned tracks play from the library; when no source has the track, Deezer's 30 s preview plays (`kind="preview"`).
@@ -142,6 +141,7 @@ class _Job:
     task: asyncio.Task[Choice]
     prio: Priority
     screen: bool = False
+    fallback: Candidate | None = None
     race: asyncio.Future[None] = field(default_factory=lambda: asyncio.get_running_loop().create_future())
 
 
@@ -235,6 +235,8 @@ async def choose(ref: str, *, background: bool = False, stale: Choice | None = N
         job.task.add_done_callback(done)
     elif not background:
         job.prio.foreground()
+        if local := _fetching.get(ref):
+            local.prio.foreground()
     if fastest and not background and not job.race.done():
         job.race.set_result(None)
     choice = await asyncio.shield(job.task)
@@ -712,6 +714,12 @@ async def _resolve(ref: str, *, probe: bool, remembered: bool, full_only: bool =
     choice = await _remembered(ref) if remembered else None
     if choice is not None and full_only and _preview(choice):
         choice = None
+    job = _inflight.get(ref)
+    if (src == "dz" and choice and choice.candidate and job and (job.screen or job.race.done())
+            and (choice.candidate.provider in VIDEO_PROVIDERS or _downloads_only(choice))):
+        # A saved video ID or HLS page is not a ready file. Race it against fresh links.
+        job.fallback = choice.candidate
+        choice = None
     how = "remembered"
     if choice is not None and probe and choice.kind == "full" and not await _opens_bounded(choice):
         choice = None  # the remembered file is gone
@@ -835,15 +843,14 @@ META_TIMEOUT_S = 1.5
 NAME_TIMEOUT_S = 3.0
 SEARCH_TIMEOUT_S = 5.0
 MIRROR_GRACE_S = 0.35
-DIRECT_HEAD_START_S = 1.25
 VIDEO_PROVIDERS = {"ytdlp", "yt_reupload"}
 # A YouTube file takes ~8 s to extract, then its URL may wait for an ad before the video (`ytdlp.MAX_AD_WAIT_S`)
 OPEN_TIMEOUT_S = 25.0
 
 
-async def _opens_bounded(choice: Choice) -> bool:
+async def _opens_bounded(choice: Choice, *, read_audio: bool = False) -> bool:
     try:
-        return await asyncio.wait_for(_opens(choice), OPEN_TIMEOUT_S)
+        return await asyncio.wait_for(_opens(choice, read_audio=True) if read_audio else _opens(choice), OPEN_TIMEOUT_S)
     except TimeoutError:
         return False
 
@@ -866,24 +873,12 @@ async def _search_sources(
     job = _inflight.get(ref)
     race = job.race if job else loop.create_future()
     limit = SELECTED_SEARCH_LIMIT if race.done() else SEARCH_LIMIT
-    direct = [p for p in providers if p.name in ("hitmos_fm", "hitmoz")]
-    prefer_direct = bool(direct) and (race.done() or in_background())
-
-    # Six visible tracks share a rate-limited mirror. Give queued lookups time to
-    # get a slot, but wake the fallback immediately when the user taps this track.
-    screen = bool(job and job.screen and any(p.name == "hitmos_fm" for p in direct))
-    mirror_done = loop.create_future()
+    screen = bool(job and job.screen)
 
     async def lookup(p: Provider) -> list[Candidate]:
-        if prefer_direct and p.name in VIDEO_PROVIDERS:
-            if screen and not race.done():
-                await asyncio.wait((mirror_done, race), timeout=SEARCH_TIMEOUT_S, return_when=asyncio.FIRST_COMPLETED)
-            if not mirror_done.done() or mirror_done.result():
-                await asyncio.sleep(DIRECT_HEAD_START_S)
-        results = await _search(ref, p, pq, trouble, limit)
-        if p.name == "hitmos_fm" and not mirror_done.done():
-            mirror_done.set_result(bool(results))
-        return results
+        if job and job.fallback and job.fallback.provider == p.name:
+            return [job.fallback]
+        return await _search(ref, p, pq, trouble, limit)
 
     searches = [(p, _spawn(lookup(p))) for p in providers]
     completed: list[asyncio.Task] = []
@@ -918,14 +913,27 @@ async def _search_sources(
             if not race.done():
                 await asyncio.wait((task, deadline, race), return_when=asyncio.FIRST_COMPLETED)
             if race.done():
-                return await _first_playable(pending, completed, deadline, trouble, full, probe)
+                return await _first_playable(pending, completed, deadline, trouble, full)
             provider = pending.pop(task)
             if deadline.done() and task in deadline.result():
                 continue
             if cands := task.result():
                 choice = full(cands)
-                if not probe or await _opens_bounded(choice):
+                if not probe:
                     return choice
+                # One probe per background track. A tap can race the remaining
+                # sources even when this probe is already waiting for a full download.
+                active = asyncio.create_task(_opens_bounded(choice, read_audio=screen))
+                try:
+                    await asyncio.wait((active, race), return_when=asyncio.FIRST_COMPLETED)
+                    if active.done() and active.result():
+                        return choice
+                    if race.done():
+                        return await _first_playable(pending, completed, deadline, trouble, full, {active: choice})
+                finally:
+                    if not active.done():
+                        active.cancel()
+                        await asyncio.gather(active, return_exceptions=True)
                 trouble.append(f"{provider.name}: файлы не открываются")
         return None
     finally:
@@ -937,9 +945,10 @@ async def _search_sources(
 
 
 async def _first_playable(pending: dict, completed: list, deadline: asyncio.Future, trouble: list[str],
-                          full: Callable[[list[Candidate]], Choice], probe: bool) -> Choice | None:
+                          full: Callable[[list[Candidate]], Choice],
+                          opening: dict[asyncio.Task, Choice] | None = None) -> Choice | None:
     """Let a direct file win while a video URL is being extracted or a local copy is loading."""
-    opening: dict[asyncio.Task, Choice] = {}
+    opening = opening or {}
     try:
         while pending or opening:
             if deadline.done():
@@ -948,13 +957,11 @@ async def _first_playable(pending: dict, completed: list, deadline: asyncio.Futu
             for task in completed:
                 if task not in pending:
                     continue
-                provider = pending.pop(task)
+                pending.pop(task)
                 if not (cands := task.result()):
                     continue
                 choice = full(cands)
-                if not probe and not _downloads_only(choice) and provider.name not in ("ytdlp", "yt_reupload"):
-                    return choice
-                opening[asyncio.create_task(_opens_bounded(choice))] = choice
+                opening[asyncio.create_task(_opens_bounded(choice, read_audio=True))] = choice
             for task in list(opening):
                 if task.done():
                     choice = opening.pop(task)
@@ -997,24 +1004,28 @@ async def _library_file(query: dict) -> tuple[Path | None, str | None]:
     return (path, nd_song_id) if path and path.is_file() else (None, None)
 
 
-async def _opens(choice: Choice) -> bool:
+async def _opens(choice: Choice, *, read_audio: bool = False) -> bool:
     """Ask the upstream for one byte: a dead link or an HTML page instead of audio moves on to the next file. A
     source without plain HTTP audio: download the copy that will play."""
     if _downloads_only(choice):
         try:
-            await _predownload(choice)
+            await _predownload(choice, speculative=read_audio)
         except Exception as e:
             log.info("listen %s: no local copy: %s", choice.ref, e)
             return False
         return True
     try:
-        resp, _ = await open_stream(choice, PROBE_RANGE)
+        resp, _ = await open_stream(choice, "bytes=0-4095" if read_audio else PROBE_RANGE)
+        try:
+            if resp.status_code not in (200, 206):
+                return False
+            return not read_audio or bool(await anext(resp.aiter_bytes(), b""))
+        finally:
+            await resp.aclose()
     except Exception as e:
         log.info("listen %s: %s does not open: %s", choice.ref,
                  choice.candidate.page_url if choice.candidate else choice.kind, e)
         return False
-    await resp.aclose()
-    return resp.status_code in (200, 206)
 
 
 async def _upstream(choice: Choice) -> StreamSource:
@@ -1048,7 +1059,7 @@ def _downloads_only(c: Choice) -> bool:
     return provider is not None and not getattr(provider, "streams", True)
 
 
-async def _predownload(c: Choice, *, background: bool | None = None) -> Path:
+async def _predownload(c: Choice, *, background: bool | None = None, speculative: bool = False) -> Path:
     """The local copy of the file (downloaded now, or already). Concurrent callers share one download; a user
     request joining a background one lifts it."""
     if c.local is not None and c.local.is_file():
@@ -1056,6 +1067,7 @@ async def _predownload(c: Choice, *, background: bool | None = None) -> Path:
         return c.local
     background = in_background() if background is None else background
     job = _fetching.get(c.ref)
+    owns_probe = speculative and job is None
     if job is None:
         assert c.candidate is not None
         prio = Priority(background)
@@ -1070,7 +1082,7 @@ async def _predownload(c: Choice, *, background: bool | None = None) -> Path:
         job.task.add_done_callback(done)
     elif not background:
         job.prio.foreground()
-    c.local = await asyncio.shield(job.task)
+    c.local = await job.task if owns_probe else await asyncio.shield(job.task)
     return c.local
 
 
@@ -1140,7 +1152,7 @@ def _server_copy(c: Choice, *, background: bool) -> _Copy:
     for ref in [r for r, old in _copies.items() if old.failed or (old.done and not old.path.is_file())]:
         del _copies[ref]
     assert c.candidate is not None
-    cp = _Copy(c.candidate, get_settings().staging_dir / LOCAL_DIR / _local_name(c.ref) / COPY_NAME,
+    cp = _Copy(c.candidate, get_settings().staging_dir / LOCAL_DIR / ("stream-" + _local_name(c.ref)) / COPY_NAME,
                Priority(background))
     cp.task = _spawn(_download_copy(c, cp), prio=cp.prio)
     _copies[c.ref] = cp

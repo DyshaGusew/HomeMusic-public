@@ -358,6 +358,26 @@ class DeezerClient:
 
         return await self._cached_list(f"dz:artist_top:{id_}:{limit}", self.cfg.ttl_artist_s, CatalogTrack, produce)
 
+    async def ranked_artist_tracks(self, artist: CatalogArtist, offset: int) -> tuple[list[CatalogTrack], int | None]:
+        """The top endpoint sometimes returns one item. Search by popularity and verify artist IDs."""
+        async def produce() -> dict:
+            data = await self._get("search/track", {
+                "q": artist.name, "order": "RANKING", "limit": PAGE_LIMIT, "index": offset,
+            })
+            items = data.get("data") or []
+            tracks = []
+            for item in items:
+                credits = [item.get("artist") or {}, *(item.get("contributors") or [])]
+                if any(str(credit.get("id")) == artist.id for credit in credits):
+                    tracks.append(map_track(item))
+            tracks.sort(key=lambda t: t.rank or 0, reverse=True)
+            # Deezer can omit unavailable results. Its index still advances by the requested page size.
+            return {"tracks": [t.model_dump(mode="json") for t in tracks],
+                    "next": offset + PAGE_LIMIT if data.get("next") else None}
+
+        page = await self._cached(f"dz:artist_rank:{artist.id}:{offset}", self.cfg.ttl_search_s, produce)
+        return [CatalogTrack.model_validate(t) for t in page["tracks"]], page["next"]
+
     async def get_artist_radio(self, id_: str | int) -> list[CatalogTrack]:
         """The artist's radio: ~50 tracks of the artist and similar ones (mixes)."""
 

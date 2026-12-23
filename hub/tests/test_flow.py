@@ -1041,3 +1041,37 @@ async def test_accept_anyway_requires_chosen_candidate(env):
     assert item["status"] == "needs_review"
     r = await c.post(f"/api/downloads/items/{item['id']}/retry", json={"accept_anyway": True})
     assert r.status_code == 400
+
+
+async def test_artist_single_top_augmented_and_paged_into_releases(env, monkeypatch):
+    from app.catalog.models import ArtistPage
+    from app.services import svc
+
+    dz = svc.deezer
+    t = dz.track.model_copy(update={"artist_ref": "dz:1", "isrc": None})
+    page = ArtistPage(artist=await dz.get_artist("1"), top_tracks=[t], albums=[dz.album])
+
+    async def get_page(id_):
+        return page
+
+    async def ranked(artist, offset):
+        if offset:
+            return [t.model_copy(update={"ref": "dz:500", "id": "500"})], None
+        return [t, t.model_copy(update={"ref": "dz:200", "duration_s": 30}),
+                *(t.model_copy(update={"ref": f"dz:{i}", "id": str(i)}) for i in range(300, 309))], 100
+
+    async def get_album(id_):
+        return dz.album.model_copy(update={"tracks": [t, t.model_copy(update={"artist_ref": "dz:2", "ref": "dz:800"})]})
+
+    monkeypatch.setattr(dz, "get_artist_page", get_page, raising=False)
+    monkeypatch.setattr(dz, "ranked_artist_tracks", ranked, raising=False)
+    monkeypatch.setattr(dz, "get_album", get_album)
+    c = env["client"]
+    url = "/api/catalog/artist/dz:1"
+    result = (await c.get(url)).json()
+    assert len(result["top_tracks"]) == 10 and result["tracks_cursor"] == "rank:100"
+    more = (await c.get(url + "/tracks", params={"cursor": result["tracks_cursor"]})).json()
+    assert more["cursor"] == "album:0" and more["tracks"][0]["ref"] == "dz:500"
+    last = (await c.get(url + "/tracks", params={"cursor": more["cursor"]})).json()
+    assert last["cursor"] is None and [x["ref"] for x in last["tracks"]] == [t.ref]
+    assert (await c.get(url + "/tracks?cursor=album:-1")).status_code == 422

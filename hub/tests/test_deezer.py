@@ -288,3 +288,22 @@ async def test_concurrent_track_lookups_share_a_single_fetch(dz, respx_mock):
     assert route.call_count == 1
     assert len({t.ref for t in tracks}) == 1
     assert not dz._loading
+
+
+async def test_ranked_artist_pagination_filters_namesakes_and_keeps_guest_appearances(dz, respx_mock):
+    from app.catalog.models import CatalogArtist
+
+    artist = CatalogArtist(ref="dz:123", id="123", name="Singer", source="dz")
+    own = {"id": 123, "name": artist.name}
+    other = {"id": 999, "name": artist.name}
+    page = respx_mock.get(f"{BASE_URL}/search/track").respond(json={"data": [
+        {"id": 1, "artist": other, "rank": 90},
+        {"id": 2, "artist": own, "rank": 10},
+        {"id": 3, "artist": other, "contributors": [own], "rank": 70},
+    ], "next": "next"})
+    tracks, nxt = await dz.ranked_artist_tracks(artist, 100)
+    assert [t.id for t in tracks] == ["3", "2"] and nxt == 200
+    assert page.calls.last.request.url.params["index"] == "100"
+    assert page.calls.last.request.url.params["order"] == "RANKING"
+    await dz.ranked_artist_tracks(artist, 100)
+    assert page.call_count == 1
